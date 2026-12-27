@@ -3,8 +3,8 @@ import { AppShell } from "@/components/dashboard/app-shell";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "WorkProof Atlas · Candidate workspace",
-  description: "A candidate-controlled view of work evidence and validation status.",
+  title: "WorkProof Atlas · Evidence workspace",
+  description: "Candidate evidence, employer proof review, and reviewer workflows.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
