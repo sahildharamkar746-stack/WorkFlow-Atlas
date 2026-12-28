@@ -180,3 +180,26 @@ button:focus-visible, a:focus-visible, input:focus-visible + .custom-checkbox, i
   .review-queue-heading { align-items: flex-start; }
   .review-case-date { margin-left: auto; }
 }
+.evidence-feed-error { color: #90656b; background: #fcf3f3; border-color: #f0dede; }
+.evidence-feed-error strong { color: #9b555e; }
+.evidence-feed-loading { color: #697992; }
+.api-list-state { display: flex; align-items: center; gap: 8px; border-top: 1px solid #f0f2f5; padding: 15px 0; color: #8995a5; font-size: 9px; }
+.api-list-empty { color: #8a8069; }
+.api-status-unknown { display: inline-flex; align-items: center; border: 1px solid #e6eaf0; border-radius: 20px; background: #f7f8fa; color: #7e8998; padding: 4px 7px; font-size: 8px; font-weight: 600; white-space: nowrap; }
+.api-table-state { height: 65px; color: #8995a5 !important; text-align: center; vertical-align: middle !important; }
+.api-table-state svg { vertical-align: middle; margin-right: 5px; }
+.api-table-empty { color: #8a8069 !important; }
+.validation-unavailable { border-top: 1px solid #eef0f4; margin-top: 10px; padding-top: 11px; }
+.validation-unavailable p { color: #929cab; font-size: 8px; line-height: 1.5; margin: 7px 0 0; }
+.evidence-details-toggle { min-width: 82px; position: relative; }
+.evidence-details-button { display: inline-flex; align-items: center; gap: 3px; border: 0; background: transparent; color: #5873b6; padding: 2px 0; font-size: 8px; font-weight: 600; cursor: pointer; }
+.evidence-details-button svg { transform: rotate(90deg); }
+.evidence-details-button[aria-expanded="true"] svg { transform: rotate(-90deg); }
+.evidence-details-popover { position: absolute; z-index: 4; right: 0; top: 22px; width: min(280px, 70vw); display: grid; gap: 6px; padding: 10px; border: 1px solid #e2e7ee; border-radius: 7px; background: #fff; box-shadow: 0 5px 18px rgba(27,42,64,.12); color: #768397; font-size: 8px; line-height: 1.45; }
+.evidence-details-popover strong { color: #35455c; font-size: 9px; }
+.evidence-details-popover small { color: #a0a9b4; }
+.evidence-details-popover .detail-error { color: #a4515b; }
+@media (max-width: 600px) {
+  .api-table-state { text-align: left; }
+  .evidence-details-popover { right: auto; left: -170px; }
+}
