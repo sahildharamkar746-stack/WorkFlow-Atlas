@@ -1,1 +1,10 @@
-# Add repository-specific ignore rules here
+# Dependencies
+node_modules/
+
+# Next.js output
+.next/
+out/
+
+# Local environment and build state
+.env*.local
+*.tsbuildinfo
