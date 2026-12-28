@@ -31,19 +31,31 @@ const ED25519_SIGNATURE_BYTES = 64;
 const UNPAD_BASE64URL_ED25519_PATTERN = /^[A-Za-z0-9_-]{86}$/;
 const KEY_ID_PATTERN = /^[^\s\u0000-\u001f\u007f]{1,256}$/;
 
-const isoDatetimeWithOffsetSchema = z.iso.datetime({ offset: true });
+const MILLISECOND_OR_COARSER_OFFSET_ISO =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+const isoDatetimeWithOffsetSchema = z.iso.datetime({ offset: true }).refine(
+  (value) => MILLISECOND_OR_COARSER_OFFSET_ISO.test(value),
+  "Timestamp precision beyond milliseconds is not supported",
+);
 const uuidSchema = z.uuid();
+
+const nonWhitespaceString = (max: number) =>
+  z.string().min(1).max(max).refine(
+    (value) => value.trim().length > 0,
+    "Must contain non-whitespace characters",
+  );
 
 const evidenceEventSchema = z.object({
   id: uuidSchema,
   persona: z.enum(["genuine", "padded", "scripted"]),
   eventType: z.enum(["task_completed", "workflow_built", "bug_resolved", "artifact_produced"]),
-  title: z.string().min(1).max(200),
-  description: z.string().min(1).max(4000),
+  title: nonWhitespaceString(200),
+  description: nonWhitespaceString(4000),
   timestamp: isoDatetimeWithOffsetSchema,
   durationMinutes: z.number().int().min(1).max(2147483647),
   source: z.enum(["synthetic", "rings"]),
-  evidenceReference: z.string().min(1).max(2048),
+  evidenceReference: nonWhitespaceString(2048),
 }).strict();
 
 const trustedAnchorSchema = z.object({
@@ -143,13 +155,17 @@ function decodeCanonicalUnpaddedEd25519Signature(signature: string): Uint8Array 
 }
 
 export function normalizeEvidenceEventV1(event: EvidenceEvent): NormalizedEvidencePayloadV1 {
+  const parsedTimestamp = isoDatetimeWithOffsetSchema.safeParse(event.timestamp);
+  if (!parsedTimestamp.success) {
+    throw new CanonicalizationError("Event timestamp must be valid ISO-8601 with offset and at most millisecond precision");
+  }
   return {
     id: event.id,
     persona: event.persona,
     eventType: event.eventType,
     title: event.title,
     description: event.description,
-    timestamp: new Date(event.timestamp).toISOString(),
+    timestamp: new Date(parsedTimestamp.data).toISOString(),
     durationMinutes: event.durationMinutes,
     source: event.source,
     evidenceReference: event.evidenceReference,
@@ -226,7 +242,7 @@ function decodeEd25519KeyRecord(keyRecord: KeyRecord): KeyDecodeResult {
     return {
       ok: false,
       status: "verification_error",
-      errorCode: "INVALID_INPUT",
+      errorCode: "INTERNAL_CRYPTO_ERROR",
       errorMessage: "Resolved public key encoding is malformed",
     };
   }
@@ -266,6 +282,23 @@ function evaluateKeyLifecycle(params: {
   const graceUntilMs = parseIsoMsStrict(keyRecord.graceUntil);
   const revokedAtMs = parseIsoMsStrict(keyRecord.revokedAt);
 
+  const hasContradictoryActiveFields =
+    keyRecord.status === "active" &&
+    (keyRecord.revokedAt !== undefined ||
+      keyRecord.revocationReason !== undefined ||
+      keyRecord.rotatedAt !== undefined ||
+      keyRecord.graceUntil !== undefined);
+  const hasContradictoryNonRevokedFields =
+    keyRecord.status !== "revoked" &&
+    (keyRecord.revokedAt !== undefined || keyRecord.revocationReason !== undefined);
+  const hasInvalidRotatedMetadata =
+    keyRecord.status === "rotated" &&
+    (rotatedAtMs === undefined || rotatedAtMs > nowMs);
+  const hasFutureRevokedAt =
+    keyRecord.status === "revoked" &&
+    revokedAtMs !== undefined &&
+    revokedAtMs > nowMs;
+
   if (
     notBeforeMs === undefined ||
     Number.isNaN(notBeforeMs) ||
@@ -274,7 +307,14 @@ function evaluateKeyLifecycle(params: {
     Number.isNaN(graceUntilMs) ||
     Number.isNaN(revokedAtMs) ||
     (notAfterMs !== undefined && notAfterMs < notBeforeMs) ||
-    (graceUntilMs !== undefined && rotatedAtMs !== undefined && graceUntilMs < rotatedAtMs)
+    (rotatedAtMs !== undefined && rotatedAtMs < notBeforeMs) ||
+    (graceUntilMs !== undefined && graceUntilMs < notBeforeMs) ||
+    (graceUntilMs !== undefined && rotatedAtMs !== undefined && graceUntilMs < rotatedAtMs) ||
+    (revokedAtMs !== undefined && revokedAtMs < notBeforeMs) ||
+    hasContradictoryActiveFields ||
+    hasContradictoryNonRevokedFields ||
+    hasInvalidRotatedMetadata ||
+    hasFutureRevokedAt
   ) {
     return {
       trusted: false,
@@ -383,25 +423,45 @@ function evaluateKeyLifecycle(params: {
     return { trusted: true, keyStateObserved: "revoked" };
   }
 
-  if (observedState === "active") {
-    if (anchorMs !== undefined && anchorMs < notBeforeMs) {
-      return {
-        trusted: false,
-        keyStateObserved: "active",
-        errorCode: "KEY_NOT_YET_VALID",
-        errorMessage: "Anchor precedes key validity window",
-      };
-    }
-    return { trusted: true, keyStateObserved: "active" };
+  if (anchorMs !== undefined && anchorMs > nowMs) {
+    return {
+      trusted: false,
+      keyStateObserved: observedState,
+      metadataCorrupt: true,
+      errorCode: "INVALID_INPUT",
+      errorMessage: "Trusted anchor timestamp cannot be in the future",
+    };
   }
 
-  if (observedState === "not_yet_valid" && anchorMs === undefined) {
+  if (observedState === "not_yet_valid") {
     return {
       trusted: false,
       keyStateObserved: "not_yet_valid",
       errorCode: "KEY_NOT_YET_VALID",
       errorMessage: "Signing key is not yet valid",
     };
+  }
+
+  if (observedState === "active") {
+    if (anchorMs !== undefined) {
+      if (anchorMs < notBeforeMs) {
+        return {
+          trusted: false,
+          keyStateObserved: "active",
+          errorCode: "KEY_NOT_YET_VALID",
+          errorMessage: "Anchor precedes key validity window",
+        };
+      }
+      if (notAfterMs !== undefined && anchorMs > notAfterMs) {
+        return {
+          trusted: false,
+          keyStateObserved: "active",
+          errorCode: "KEY_EXPIRED",
+          errorMessage: "Anchor exceeds key expiration window",
+        };
+      }
+    }
+    return { trusted: true, keyStateObserved: "active" };
   }
 
   if (anchorMs === undefined) {
@@ -490,6 +550,15 @@ export async function verifyEvidenceProof(
   let trustedAnchorRecordedAt: string | undefined;
   let anchorMs: number | undefined;
   if (options.trustedAnchor !== undefined) {
+    if (context !== "historical_audit") {
+      return buildResult({
+        status: "verification_error",
+        errorCode: "INVALID_INPUT",
+        errorMessage: "Trusted anchor is only valid in historical_audit context",
+        verificationContext: context,
+        evaluatedAt,
+      });
+    }
     const parsedAnchor = trustedAnchorSchema.safeParse(options.trustedAnchor);
     if (!parsedAnchor.success) {
       return buildResult({
@@ -501,7 +570,74 @@ export async function verifyEvidenceProof(
       });
     }
     anchorMs = Date.parse(parsedAnchor.data.recordedAt);
+    if (anchorMs > now.getTime()) {
+      return buildResult({
+        status: "verification_error",
+        errorCode: "INVALID_INPUT",
+        errorMessage: "Trusted anchor timestamp cannot be in the future",
+        verificationContext: context,
+        evaluatedAt,
+      });
+    }
     trustedAnchorRecordedAt = new Date(anchorMs).toISOString();
+  }
+
+  if (typeof input !== "object" || Array.isArray(input)) {
+    return buildResult({
+      status: "verification_error",
+      errorCode: "INVALID_INPUT",
+      errorMessage: "Proof verification input must be an object",
+      verificationContext: context,
+      evaluatedAt,
+      trustedAnchorRecordedAt,
+    });
+  }
+
+  const rawInput = input as unknown as Record<string, unknown>;
+  const rawKeyId = typeof rawInput.keyId === "string" && KEY_ID_PATTERN.test(rawInput.keyId)
+    ? rawInput.keyId
+    : undefined;
+
+  if (
+    (typeof rawInput.cryptoSchemaVersion === "number" &&
+      Number.isInteger(rawInput.cryptoSchemaVersion) &&
+      rawInput.cryptoSchemaVersion !== CRYPTO_SCHEMA_VERSION) ||
+    (typeof rawInput.evidenceSchemaVersion === "number" &&
+      Number.isInteger(rawInput.evidenceSchemaVersion) &&
+      rawInput.evidenceSchemaVersion !== EVIDENCE_PAYLOAD_SCHEMA_VERSION)
+  ) {
+    return buildResult({
+      status: "verification_error",
+      errorCode: "UNSUPPORTED_VERSION",
+      errorMessage: "Unsupported cryptographic or evidence schema version",
+      verificationContext: context,
+      evaluatedAt,
+      trustedAnchorRecordedAt,
+      keyId: rawKeyId,
+    });
+  }
+
+  if (
+    (typeof rawInput.signatureAlgorithm === "string" &&
+      rawInput.signatureAlgorithm.length > 0 &&
+      rawInput.signatureAlgorithm !== "Ed25519") ||
+    (typeof rawInput.canonicalization === "string" &&
+      rawInput.canonicalization.length > 0 &&
+      rawInput.canonicalization !== "jcs-rfc8785-v1") ||
+    (typeof rawInput.digestAlgorithm === "string" &&
+      rawInput.digestAlgorithm.length > 0 &&
+      rawInput.digestAlgorithm !== "sha-256")
+  ) {
+    return buildResult({
+      status: "unknown_or_untrusted",
+      errorCode: "UNSUPPORTED_ALGORITHM",
+      errorMessage: "Cryptographic algorithm or canonicalization scheme is not permitted",
+      verificationContext: context,
+      evaluatedAt,
+      trustedAnchorRecordedAt,
+      keyId: rawKeyId,
+      assessments: { keyTrust: "untrusted" },
+    });
   }
 
   const parsedInput = baseVerificationEnvelopeSchema.safeParse(input);
@@ -513,41 +649,11 @@ export async function verifyEvidenceProof(
       verificationContext: context,
       evaluatedAt,
       trustedAnchorRecordedAt,
+      keyId: rawKeyId,
     });
   }
 
   const envelope = parsedInput.data;
-  if (
-    envelope.cryptoSchemaVersion !== CRYPTO_SCHEMA_VERSION ||
-    envelope.evidenceSchemaVersion !== EVIDENCE_PAYLOAD_SCHEMA_VERSION
-  ) {
-    return buildResult({
-      status: "verification_error",
-      errorCode: "UNSUPPORTED_VERSION",
-      errorMessage: "Unsupported cryptographic or evidence schema version",
-      verificationContext: context,
-      evaluatedAt,
-      trustedAnchorRecordedAt,
-      keyId: envelope.keyId,
-    });
-  }
-
-  if (
-    envelope.signatureAlgorithm !== "Ed25519" ||
-    envelope.canonicalization !== "jcs-rfc8785-v1" ||
-    envelope.digestAlgorithm !== "sha-256"
-  ) {
-    return buildResult({
-      status: "unknown_or_untrusted",
-      errorCode: "UNSUPPORTED_ALGORITHM",
-      errorMessage: "Cryptographic algorithm or canonicalization scheme is not permitted",
-      verificationContext: context,
-      evaluatedAt,
-      trustedAnchorRecordedAt,
-      keyId: envelope.keyId,
-      assessments: { keyTrust: "untrusted" },
-    });
-  }
 
   if (new Set(envelope.evidenceIds).size !== envelope.evidenceIds.length) {
     return buildResult({
@@ -710,6 +816,24 @@ export async function verifyEvidenceProof(
         signatureMath: "not_assessed",
         keyTrust: "unknown",
       },
+    });
+  }
+
+  if (keyRecord.keyId !== envelope.keyId) {
+    return buildResult({
+      status: "verification_error",
+      errorCode: "INTERNAL_CRYPTO_ERROR",
+      errorMessage: "Resolved key record does not match requested keyId",
+      verificationContext: context,
+      evaluatedAt,
+      trustedAnchorRecordedAt,
+      evidenceDigest,
+      signedMessageDigest,
+      proofArtifactDigest,
+      keyId: envelope.keyId,
+      signatureAlgorithm: "Ed25519",
+      canonicalization: "jcs-rfc8785-v1",
+      assessments: { payloadIntegrity: "verified" },
     });
   }
 

@@ -1,4 +1,11 @@
-import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from "node:crypto";
+import {
+  createHash,
+  createPublicKey,
+  generateKeyPairSync,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+  type KeyObject,
+} from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { CanonicalizationError, canonicalizeJson, canonicalizeToUtf8Bytes } from "@/lib/crypto/canonicalize";
 import {
@@ -116,6 +123,7 @@ function assertResultInvariants(result: CryptoVerificationResult): void {
   expect(result.assessments.signerAuthorization).toBe("not_assessed");
   expect(result.assessments.timestampAuthenticity).toBe("not_assessed");
   expect(result.assessments.evidenceProvenance).toBe("not_assessed");
+  expect(result.errorCode).not.toBe("REPLAY_DETECTED");
 }
 
 describe("RFC 8785 (JCS) canonicalization", () => {
@@ -136,18 +144,60 @@ describe("RFC 8785 (JCS) canonicalization", () => {
     );
   });
 
-  it("matches RFC 8785 Appendix B number, literal, string-escape, and structural rules", () => {
-    // RFC 8785 Appendix B values/numbers/weird patterns
-    const vector = {
-      numbers: [333333333.3333333, 1e30, 4.5, 2e-3, 0.0000001, -0, 1e21, 1e20, 1e-6, 1e-7],
-      literals: [null, true, false],
-      controls: "\b\f\n\r\t\u0000\u001f\"\\/",
-      nested: { b: 2, a: 1 },
-    };
-
-    expect(canonicalizeJson(vector)).toBe(
-      "{\"controls\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\\\"\\\\/\",\"literals\":[null,true,false],\"nested\":{\"a\":1,\"b\":2},\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-7,0,1e+21,100000000000000000000,0.000001,1e-7]}",
+  it("matches official RFC 8785 Appendix B number, literal, escaping, french, arrays, and structural rules", () => {
+    const numbersVector = [
+      333333333.3333333,
+      1e30,
+      4.5,
+      2e-3,
+      0.0000001,
+      -0,
+      0,
+      1e21,
+      1e20,
+      1e-6,
+      1e-7,
+      5e-324,
+      1.7976931348623157e308,
+      -1.7976931348623157e308,
+      Number.MIN_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    ];
+    expect(canonicalizeJson(numbersVector)).toBe(
+      "[333333333.3333333,1e+30,4.5,0.002,1e-7,0,0,1e+21,100000000000000000000,0.000001,1e-7,5e-324,1.7976931348623157e+308,-1.7976931348623157e+308,-9007199254740991,9007199254740991]",
     );
+
+    const arraysAndStructures = [56, { "10": {}, "1": [] }, [], { b: [true, false, null], a: "😀/\u00e9" }];
+    expect(canonicalizeJson(arraysAndStructures)).toBe(
+      "[56,{\"1\":[],\"10\":{}},[],{\"a\":\"😀/é\",\"b\":[true,false,null]}]",
+    );
+
+    const controls = "\b\f\n\r\t\u0000\u001f\"\\/";
+    expect(canonicalizeJson({ controls })).toBe(
+      "{\"controls\":\"\\b\\f\\n\\r\\t\\u0000\\u001f\\\"\\\\/\"}",
+    );
+  });
+
+  it("rejects sparse arrays, enumerable property getters, and maxBytes budget overflows", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const sparseWithHole = [1, , 3];
+    const emptySlots = new Array(2);
+
+    let getterInvoked = false;
+    const objectWithGetter = {};
+    Object.defineProperty(objectWithGetter, "trap", {
+      enumerable: true,
+      get() {
+        getterInvoked = true;
+        return "side-effect";
+      },
+    });
+
+    expect(() => canonicalizeJson(sparseWithHole)).toThrow(CanonicalizationError);
+    expect(() => canonicalizeJson(emptySlots)).toThrow(CanonicalizationError);
+    expect(() => canonicalizeJson(objectWithGetter)).toThrow(CanonicalizationError);
+    expect(getterInvoked).toBe(false);
+    expect(() => canonicalizeJson({ payload: "abcdefghij" }, { maxBytes: 10 })).toThrow(CanonicalizationError);
   });
 
   it("preserves Unicode code points without performing NFC/NFD normalization", () => {
@@ -200,6 +250,73 @@ describe("RFC 8785 (JCS) canonicalization", () => {
 });
 
 describe("PureEdDSA message reconstruction and digest separation", () => {
+  it("passes independent RFC 8032 section 7.1 Ed25519 test vectors", () => {
+    const spkiPrefix = Buffer.from("302a300506032b6570032100", "hex");
+    const vectors = [
+      {
+        pk: "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        msg: "",
+        sig: "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+      },
+      {
+        pk: "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        msg: "72",
+        sig: "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+      },
+      {
+        pk: "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        msg: "af82",
+        sig: "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+      },
+    ];
+
+    for (const vec of vectors) {
+      const keyObj = createPublicKey({
+        key: Buffer.concat([spkiPrefix, Buffer.from(vec.pk, "hex")]),
+        format: "der",
+        type: "spki",
+      });
+      expect(cryptoVerify(null, Buffer.from(vec.msg, "hex"), keyObj, Buffer.from(vec.sig, "hex"))).toBe(true);
+      expect(cryptoVerify(null, Buffer.from(`${vec.msg}00`, "hex"), keyObj, Buffer.from(vec.sig, "hex"))).toBe(false);
+    }
+  });
+
+  it("verifies against a hardcoded independently constructed signed-message byte fixture", async () => {
+    const fixedKey = makeEd25519KeyPair("key-fixed-1");
+    const resolver = createTestKeyResolver([fixedKey.record]);
+    const expectedEvidenceHash = "7c89d0986d50b1728c25f5ee9c9da4f1887257c2e6122ca4db786dc74f9ffe4a";
+    const expectedMsgHash = "2684a2f263321c26fd54d7a672a7519b097260e95b668f13ceac482839716a19";
+
+    const hardcodedSignedMessage =
+      "WorkFlow-Atlas:EvidenceProof:v1\n" +
+      `{"canonicalization":"jcs-rfc8785-v1","cryptoSchemaVersion":1,"digestAlgorithm":"sha-256","events":[{"description":"Implemented RFC 8785 canonicalizer and PureEdDSA verifier.","durationMinutes":45,"eventType":"task_completed","evidenceReference":"pr-42-commit-abc","id":"550e8400-e29b-41d4-a716-446655440000","persona":"genuine","source":"synthetic","timestamp":"2026-12-28T10:00:00.000Z","title":"Completed cryptographic core design"}],"evidenceHash":"${expectedEvidenceHash}","evidenceIds":["550e8400-e29b-41d4-a716-446655440000"],"evidenceSchemaVersion":1,"keyId":"key-fixed-1","signatureAlgorithm":"Ed25519"}`;
+
+    const hardcodedBytes = Buffer.from(hardcodedSignedMessage, "utf8");
+    expect(createHash("sha256").update(hardcodedBytes).digest("hex")).toBe(expectedMsgHash);
+
+    const directSig = cryptoSign(null, hardcodedBytes, fixedKey.privateKey);
+    const result = await verifyEvidenceProof(
+      {
+        cryptoSchemaVersion: 1,
+        signatureAlgorithm: "Ed25519",
+        canonicalization: "jcs-rfc8785-v1",
+        digestAlgorithm: "sha-256",
+        keyId: "key-fixed-1",
+        evidenceSchemaVersion: 1,
+        evidenceIds: [SAMPLE_EVENT.id],
+        events: [SAMPLE_EVENT],
+        expectedEvidenceDigest: expectedEvidenceHash,
+        signature: directSig.toString("base64url"),
+      },
+      { keyResolver: resolver, clock: () => new Date("2026-12-28T12:00:00.000Z") },
+    );
+
+    assertResultInvariants(result);
+    expect(result.verified).toBe(true);
+    expect(result.evidenceDigest).toBe(expectedEvidenceHash);
+    expect(result.signedMessageDigest).toBe(expectedMsgHash);
+  });
+
   it("constructs exact domain-separated bytes M and distinguishes all three digests", () => {
     const keyPair = makeEd25519KeyPair("key-active-1");
     const signed = signProof({ keyId: keyPair.keyId, privateKey: keyPair.privateKey, includeExpectedDigest: true });
@@ -435,7 +552,15 @@ describe("Tampering, metadata substitution, and invalid signatures", () => {
       notBefore: "2026-01-01T00:00:00.000Z",
     };
 
-    const resolver = createTestKeyResolver([keyPair.record, ecRecord, malformedRecord]);
+    const badAlgRecord: KeyRecord = {
+      keyId: "key-alg-mismatch",
+      algorithm: "ES256",
+      publicKey: keyPair.record.publicKey,
+      status: "active",
+      notBefore: "2026-01-01T00:00:00.000Z",
+    };
+
+    const resolver = createTestKeyResolver([keyPair.record, ecRecord, malformedRecord, badAlgRecord]);
     const signed = signProof({ keyId: keyPair.keyId, privateKey: keyPair.privateKey });
 
     for (const alg of ["none", "Ed25519ph", "ES256", "HS256"]) {
@@ -448,8 +573,18 @@ describe("Tampering, metadata substitution, and invalid signatures", () => {
       expect(downgradeRes.errorCode).toBe("UNSUPPORTED_ALGORITHM");
     }
 
+    // Downgrade with oversized signature (> 256 chars) must still report UNSUPPORTED_ALGORITHM
+    const rsaDowngrade = await verifyEvidenceProof(
+      { ...signed.input, signatureAlgorithm: "RS256", signature: "A".repeat(342) },
+      { keyResolver: resolver, clock: () => new Date("2026-12-28T12:00:00.000Z") },
+    );
+    assertResultInvariants(rsaDowngrade);
+    expect(rsaDowngrade.status).toBe("unknown_or_untrusted");
+    expect(rsaDowngrade.errorCode).toBe("UNSUPPORTED_ALGORITHM");
+
+    // Version 2 envelope with extra v2 fields & oversized sig must report UNSUPPORTED_VERSION
     const versionRes = await verifyEvidenceProof(
-      { ...signed.input, cryptoSchemaVersion: 2 },
+      { ...signed.input, cryptoSchemaVersion: 2, signature: "A".repeat(400), fileDigests: [] } as unknown as CryptoVerificationInput,
       { keyResolver: resolver, clock: () => new Date("2026-12-28T12:00:00.000Z") },
     );
     assertResultInvariants(versionRes);
@@ -465,6 +600,15 @@ describe("Tampering, metadata substitution, and invalid signatures", () => {
     expect(ecMismatchRes.status).toBe("unknown_or_untrusted");
     expect(ecMismatchRes.errorCode).toBe("KEY_ALGORITHM_MISMATCH");
 
+    const badAlgSigned = signProof({ keyId: "key-alg-mismatch", privateKey: keyPair.privateKey });
+    const badAlgRes = await verifyEvidenceProof(badAlgSigned.input, {
+      keyResolver: resolver,
+      clock: () => new Date("2026-12-28T12:00:00.000Z"),
+    });
+    assertResultInvariants(badAlgRes);
+    expect(badAlgRes.status).toBe("unknown_or_untrusted");
+    expect(badAlgRes.errorCode).toBe("KEY_ALGORITHM_MISMATCH");
+
     const malformedKeySigned = signProof({ keyId: "key-malformed-pem", privateKey: keyPair.privateKey });
     const malformedKeyRes = await verifyEvidenceProof(malformedKeySigned.input, {
       keyResolver: resolver,
@@ -472,8 +616,66 @@ describe("Tampering, metadata substitution, and invalid signatures", () => {
     });
     assertResultInvariants(malformedKeyRes);
     expect(malformedKeyRes.status).toBe("verification_error");
-    expect(malformedKeyRes.errorCode).toBe("INVALID_INPUT");
+    expect(malformedKeyRes.errorCode).toBe("INTERNAL_CRYPTO_ERROR");
     expect(JSON.stringify(malformedKeyRes)).not.toContain("SECRET_PEM_SENTINEL_NOT_A_VALID_KEY");
+  });
+
+  it("rejects sub-millisecond timestamps, invalid calendar dates, whitespace-only text, duplicate IDs, and bundle reordering", async () => {
+    const keyPair = makeEd25519KeyPair("key-active-1");
+    const resolver = createTestKeyResolver([keyPair.record]);
+    const now = new Date("2026-12-28T12:00:00.000Z");
+    const signed = signProof({ keyId: keyPair.keyId, privateKey: keyPair.privateKey });
+
+    // Sub-millisecond timestamp must NOT silently collapse to .123Z
+    expect(() =>
+      buildSignedEvidenceMessageV1({
+        keyId: keyPair.keyId,
+        evidenceIds: [SAMPLE_EVENT.id],
+        events: [{ ...SAMPLE_EVENT, timestamp: "2026-12-28T10:00:00.123456Z" }],
+      }),
+    ).toThrow(CanonicalizationError);
+
+    const subMsRes = await verifyEvidenceProof(
+      {
+        ...signed.input,
+        events: [{ ...SAMPLE_EVENT, timestamp: "2026-12-28T10:00:00.123456Z" }],
+      },
+      { keyResolver: resolver, clock: () => now },
+    );
+    assertResultInvariants(subMsRes);
+    expect(subMsRes.status).toBe("verification_error");
+    expect(subMsRes.errorCode).toBe("INVALID_INPUT");
+
+    for (const badInput of [
+      { ...signed.input, events: [{ ...SAMPLE_EVENT, timestamp: "2026-02-30T10:00:00Z" }] },
+      { ...signed.input, events: [{ ...SAMPLE_EVENT, title: "   " }] },
+      { ...signed.input, expectedEvidenceDigest: "NOT_HEX" },
+      { ...signed.input, claimedSignedAt: "not-a-timestamp" },
+      { ...signed.input, evidenceIds: [SAMPLE_EVENT.id, SAMPLE_EVENT.id], events: [SAMPLE_EVENT, SAMPLE_EVENT] },
+    ]) {
+      const badRes = await verifyEvidenceProof(badInput, { keyResolver: resolver, clock: () => now });
+      assertResultInvariants(badRes);
+      expect(badRes.status).toBe("verification_error");
+      expect(badRes.errorCode).toBe("INVALID_INPUT");
+    }
+
+    // Reordered bundle & expectedEvidenceIds length mismatch -> REFERENCE_MISMATCH
+    const signedPair = signProof({ keyId: keyPair.keyId, privateKey: keyPair.privateKey, events: [SAMPLE_EVENT, SECOND_EVENT] });
+    const reorderedRes = await verifyEvidenceProof(
+      { ...signedPair.input, evidenceIds: [SECOND_EVENT.id, SAMPLE_EVENT.id] },
+      { keyResolver: resolver, clock: () => now },
+    );
+    assertResultInvariants(reorderedRes);
+    expect(reorderedRes.status).toBe("invalid");
+    expect(reorderedRes.errorCode).toBe("REFERENCE_MISMATCH");
+
+    const lengthMismatchRes = await verifyEvidenceProof(
+      { ...signedPair.input, expectedEvidenceIds: [SAMPLE_EVENT.id] },
+      { keyResolver: resolver, clock: () => now },
+    );
+    assertResultInvariants(lengthMismatchRes);
+    expect(lengthMismatchRes.status).toBe("invalid");
+    expect(lengthMismatchRes.errorCode).toBe("REFERENCE_MISMATCH");
   });
 });
 
@@ -554,6 +756,16 @@ describe("Key lifecycle and historical timestamp policy", () => {
     expect(rotatedGrace.verified).toBe(true);
     expect(rotatedGrace.keyStateObserved).toBe("rotated");
 
+    // Rotated key fails even with allowRotatedDuringGrace once graceUntil has elapsed
+    const rotatedAfterGrace = await verifyEvidenceProof(rotatedSigned.input, {
+      keyResolver: resolver,
+      clock: () => new Date("2026-12-30T00:00:00.000Z"),
+      allowRotatedDuringGrace: true,
+    });
+    assertResultInvariants(rotatedAfterGrace);
+    expect(rotatedAfterGrace.verified).toBe(false);
+    expect(rotatedAfterGrace.errorCode).toBe("KEY_ROTATED");
+
     // Unknown key
     const unknownRes = await verifyEvidenceProof(
       { ...rotatedSigned.input, keyId: "missing-key-id" },
@@ -564,6 +776,42 @@ describe("Key lifecycle and historical timestamp policy", () => {
     expect(unknownRes.errorCode).toBe("KEY_NOT_FOUND");
     expect(unknownRes.assessments.keyTrust).toBe("unknown");
     expect(unknownRes.assessments.signatureMath).toBe("not_assessed");
+  });
+
+  it("rejects KeyResolver keyId mismatches and contradictory KeyRecord lifecycle metadata", async () => {
+    const keyPair = makeEd25519KeyPair("key-real");
+    const signed = signProof({ keyId: keyPair.keyId, privateKey: keyPair.privateKey });
+    const now = new Date("2026-12-28T12:00:00.000Z");
+
+    const mismatchedIdResolver: KeyResolver = {
+      async resolveKey() {
+        return { ...keyPair.record, keyId: "key-different" };
+      },
+    };
+    const mismatchRes = await verifyEvidenceProof(signed.input, { keyResolver: mismatchedIdResolver, clock: () => now });
+    assertResultInvariants(mismatchRes);
+    expect(mismatchRes.status).toBe("verification_error");
+    expect(mismatchRes.errorCode).toBe("INTERNAL_CRYPTO_ERROR");
+
+    const contradictoryRecords: KeyRecord[] = [
+      { ...keyPair.record, status: "active", revokedAt: "2026-12-20T00:00:00.000Z" },
+      { ...keyPair.record, status: "active", rotatedAt: "2026-12-20T00:00:00.000Z" },
+      { ...keyPair.record, status: "rotated" }, // missing rotatedAt
+      { ...keyPair.record, status: "rotated", rotatedAt: "2027-01-05T00:00:00.000Z" }, // rotatedAt in future
+      { ...keyPair.record, notAfter: "2025-12-31T00:00:00.000Z" }, // notAfter < notBefore
+      { ...keyPair.record, notBefore: "invalid-iso" },
+    ];
+
+    for (const badRecord of contradictoryRecords) {
+      const badRes = await verifyEvidenceProof(signed.input, {
+        keyResolver: createTestKeyResolver([badRecord]),
+        clock: () => now,
+      });
+      assertResultInvariants(badRes);
+      expect(badRes.status).toBe("verification_error");
+      expect(badRes.errorCode).toBe("INTERNAL_CRYPTO_ERROR");
+      expect(badRes.assessments.keyTrust).toBe("not_assessed");
+    }
   });
 
   it("evaluates historical proofs using authoritative trustedAnchor, rejects backdated claimedSignedAt, and keeps timestampAuthenticity not_assessed", async () => {
@@ -689,6 +937,118 @@ describe("Key lifecycle and historical timestamp policy", () => {
     });
     assertResultInvariants(afterRotation);
     expect(afterRotation.errorCode).toBe("KEY_ROTATED");
+
+    // Finding 1 protections: reject future anchors (> clock) and anchors outside active key validity or on not_yet_valid keys
+    const activeKey = makeEd25519KeyPair("key-hist-active", {
+      status: "active",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      notAfter: "2026-12-31T00:00:00.000Z",
+    });
+    const activePastNotAfter = makeEd25519KeyPair("key-active-short", {
+      status: "active",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      notAfter: "2026-12-20T00:00:00.000Z",
+    });
+    const notYetValidKey = makeEd25519KeyPair("key-not-yet-valid", {
+      status: "active",
+      notBefore: "2027-02-01T00:00:00.000Z",
+      notAfter: "2028-01-01T00:00:00.000Z",
+    });
+    const activeResolver = createTestKeyResolver([activeKey.record, activePastNotAfter.record, notYetValidKey.record]);
+
+    // Active key with future anchor (> clock) -> INVALID_INPUT
+    const futureAnchorActive = await verifyEvidenceProof(
+      signProof({ keyId: activeKey.keyId, privateKey: activeKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2027-06-01T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(futureAnchorActive);
+    expect(futureAnchorActive.status).toBe("verification_error");
+    expect(futureAnchorActive.errorCode).toBe("INVALID_INPUT");
+
+    // not_yet_valid key with future anchor (> clock) -> rejected (INVALID_INPUT), and with <= clock anchor -> KEY_NOT_YET_VALID
+    const futureKeyFutureAnchor = await verifyEvidenceProof(
+      signProof({ keyId: notYetValidKey.keyId, privateKey: notYetValidKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2027-02-15T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(futureKeyFutureAnchor);
+    expect(futureKeyFutureAnchor.verified).toBe(false);
+    expect(futureKeyFutureAnchor.errorCode).toBe("INVALID_INPUT");
+
+    const futureKeyPastAnchor = await verifyEvidenceProof(
+      signProof({ keyId: notYetValidKey.keyId, privateKey: notYetValidKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2026-12-01T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(futureKeyPastAnchor);
+    expect(futureKeyPastAnchor.errorCode).toBe("KEY_NOT_YET_VALID");
+
+    // trustedAnchor passed in ingestion mode -> INVALID_INPUT
+    const anchorInIngestion = await verifyEvidenceProof(
+      signProof({ keyId: activeKey.keyId, privateKey: activeKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "ingestion",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2026-06-01T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(anchorInIngestion);
+    expect(anchorInIngestion.status).toBe("verification_error");
+    expect(anchorInIngestion.errorCode).toBe("INVALID_INPUT");
+    expect(anchorInIngestion.trustedAnchorRecordedAt).toBeUndefined();
+
+    // Active-labeled key whose notAfter (Dec 20) already passed before clock (Dec 28) with anchor Dec 25 -> KEY_EXPIRED
+    const activeAfterNotAfter = await verifyEvidenceProof(
+      signProof({ keyId: activePastNotAfter.keyId, privateKey: activePastNotAfter.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2026-12-25T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(activeAfterNotAfter);
+    expect(activeAfterNotAfter.errorCode).toBe("KEY_EXPIRED");
+
+    // Malformed trustedAnchor -> INVALID_INPUT
+    const invalidAnchor = await verifyEvidenceProof(
+      signProof({ keyId: activeKey.keyId, privateKey: activeKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "not-an-iso" },
+      },
+    );
+    assertResultInvariants(invalidAnchor);
+    expect(invalidAnchor.status).toBe("verification_error");
+    expect(invalidAnchor.errorCode).toBe("INVALID_INPUT");
+
+    const activeBeforeNotBefore = await verifyEvidenceProof(
+      signProof({ keyId: activeKey.keyId, privateKey: activeKey.privateKey }).input,
+      {
+        keyResolver: activeResolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2025-12-01T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(activeBeforeNotBefore);
+    expect(activeBeforeNotBefore.errorCode).toBe("KEY_NOT_YET_VALID");
   });
 });
 

@@ -14,6 +14,18 @@ export interface CanonicalizeOptions {
   maxBytes?: number;
 }
 
+interface ByteBudget {
+  usedBytes: number;
+  maxBytes: number;
+}
+
+function addBytes(budget: ByteBudget, fragment: string): void {
+  budget.usedBytes += Buffer.byteLength(fragment, "utf8");
+  if (budget.usedBytes > budget.maxBytes) {
+    throw new CanonicalizationError("Canonicalized JSON exceeds maximum allowed byte length");
+  }
+}
+
 /**
  * Compares two strings strictly by UTF-16 code units (RFC 8785 section 3.2.3),
  * avoiding locale collation and UTF-8/code-point ordering differences above U+FFFF.
@@ -98,16 +110,29 @@ function serializeValue(
   depth: number,
   maxDepth: number,
   ancestors: Set<object>,
+  budget: ByteBudget,
 ): string {
-  if (value === null) return "null";
+  if (value === null) {
+    addBytes(budget, "null");
+    return "null";
+  }
 
   switch (typeof value) {
-    case "boolean":
-      return value ? "true" : "false";
-    case "number":
-      return serializeCanonicalNumber(value);
-    case "string":
-      return serializeCanonicalString(value);
+    case "boolean": {
+      const lit = value ? "true" : "false";
+      addBytes(budget, lit);
+      return lit;
+    }
+    case "number": {
+      const num = serializeCanonicalNumber(value);
+      addBytes(budget, num);
+      return num;
+    }
+    case "string": {
+      const str = serializeCanonicalString(value);
+      addBytes(budget, str);
+      return str;
+    }
     case "object":
       break;
     default:
@@ -125,7 +150,15 @@ function serializeValue(
   if (Array.isArray(obj)) {
     ancestors.add(obj);
     try {
-      const items = obj.map((item) => serializeValue(item, depth + 1, maxDepth, ancestors));
+      addBytes(budget, "[]");
+      const items: string[] = [];
+      for (let i = 0; i < obj.length; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(obj, i)) {
+          throw new CanonicalizationError("Sparse arrays are not valid in JSON");
+        }
+        if (i > 0) addBytes(budget, ",");
+        items.push(serializeValue(obj[i], depth + 1, maxDepth, ancestors, budget));
+      }
       return `[${items.join(",")}]`;
     } finally {
       ancestors.delete(obj);
@@ -146,20 +179,31 @@ function serializeValue(
     if (FORBIDDEN_KEYS.has(key)) {
       throw new CanonicalizationError(`Forbidden property key "${key}"`);
     }
+    const desc = Object.getOwnPropertyDescriptor(obj, key);
+    if (!desc || !("value" in desc)) {
+      throw new CanonicalizationError(`Accessor property "${key}" is not permitted`);
+    }
     serializeCanonicalString(key);
   }
   keys.sort(compareUtf16CodeUnits);
 
   ancestors.add(obj);
   try {
-    const record = obj as Record<string, unknown>;
+    addBytes(budget, "{}");
     const entries: string[] = [];
-    for (const key of keys) {
-      const propValue = record[key];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (!desc || !("value" in desc)) {
+        throw new CanonicalizationError(`Accessor property "${key}" is not permitted`);
+      }
+      const propValue = desc.value;
       if (propValue === undefined) {
         throw new CanonicalizationError(`Property "${key}" has undefined value`);
       }
-      entries.push(`${serializeCanonicalString(key)}:${serializeValue(propValue, depth + 1, maxDepth, ancestors)}`);
+      const serializedKey = serializeCanonicalString(key);
+      addBytes(budget, `${i > 0 ? "," : ""}${serializedKey}:`);
+      entries.push(`${serializedKey}:${serializeValue(propValue, depth + 1, maxDepth, ancestors, budget)}`);
     }
     return `{${entries.join(",")}}`;
   } finally {
@@ -174,11 +218,8 @@ function serializeValue(
 export function canonicalizeJson(value: unknown, options: CanonicalizeOptions = {}): string {
   const maxDepth = options.maxDepth ?? MAX_DEFAULT_DEPTH;
   const maxBytes = options.maxBytes ?? MAX_DEFAULT_UTF8_BYTES;
-  const serialized = serializeValue(value, 0, maxDepth, new Set());
-  if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
-    throw new CanonicalizationError("Canonicalized JSON exceeds maximum allowed byte length");
-  }
-  return serialized;
+  const budget: ByteBudget = { usedBytes: 0, maxBytes };
+  return serializeValue(value, 0, maxDepth, new Set(), budget);
 }
 
 export function canonicalizeToUtf8Bytes(value: unknown, options: CanonicalizeOptions = {}): Uint8Array {
