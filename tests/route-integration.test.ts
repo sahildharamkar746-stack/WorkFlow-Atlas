@@ -15,7 +15,7 @@ const submission = {
 };
 const authenticatedUser = { id: userId, app_metadata: { role: "candidate" }, user_metadata: { role: "admin" } };
 
-test("mounted POST route authenticates with Supabase and persists through PostgREST", async () => {
+test("mounted POST trusts app_metadata role, ignores user_metadata role, and persists through PostgREST", async () => {
   const originalFetch = globalThis.fetch;
   const originalEnv = { ...process.env };
   process.env.SUPABASE_URL = "https://project.example";

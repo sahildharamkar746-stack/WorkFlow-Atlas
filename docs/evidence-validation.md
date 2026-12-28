@@ -57,13 +57,50 @@ The result table stores metadata and issues only, not file bytes, filenames, or 
 
 ## Integration contracts
 
+### Shared type and API assumptions
+
+- `EvidenceEvent` is the inner event payload. `candidateId` and `schemaVersion` are API envelope fields in `EvidenceSubmission`; they are not fields on `EvidenceEvent`.
+- `EvidenceEvent.evidenceReference` is currently a client supplied string. This branch has no evidence-object table/storage contract to validate or foreign-key it against. The API persists the string as a reference and does not treat it as proof that the upload is stored.
+- `EvidenceFileMetadata` is optional in the type, but file metadata by itself is rejected by the endpoint. Actual file bytes arrive as the multipart `file` part. If metadata is also supplied in `submission.file`, it must exactly agree with the upload.
+- The API-specific `EvidenceValidationResult` is not assignment-compatible with shared `ValidationResult`: it has `id`, actor/reference/version, `valid`, and structured `issues`, while shared `ValidationResult` has `confidence` and `reasons`. Do not cast one to the other. Member 3 or the project contract owner needs to confirm whether an explicit adapter is wanted.
+- Shared `EvidenceStatus` contains `suspicious`; this subsystem currently emits only `validated` and `needs_review`. `validated` here means metadata and file checks passed. It says nothing about cryptographic validity, issuer trust, or credential status.
+- `ProofRecord` is defined by shared types but is not part of the current evidence submission or validation response. The crypto handoff below must confirm how it associates `evidenceIds` with `EvidenceEvent.id` and the persisted evidence reference.
+
+These assumptions were found by comparing the implementation with `types/evidence.ts`. Shared types were not changed.
+
 ### Member 1: cryptographic boundary
 
-The backend's validated canonical data shape remains the shared `EvidenceEvent` with `schemaVersion: 1`; file bytes are a separate upload part. The validation API does not normalize bytes for hashing and does not claim a hash, signature, or signature verification result. Member 1 must confirm canonical serialization, crypto input/output types, and how `ProofRecord` hash/signature/public-key fields are returned before an adapter is implemented. This subsystem can pass the evidence identifier/reference and validated event plus the `EvidenceValidationResult` to that adapter once its exact contract is supplied.
+No crypto adapter is present in this branch. The following is the required handoff proposal, not an implemented or Member 1-approved contract:
+
+| Boundary | Proposed data | Member 1 confirmation needed |
+| --- | --- | --- |
+| Adapter input | Shared `EvidenceEvent`; `schemaVersion`; the matching `ProofRecord`; and either actual uploaded bytes or a durable evidence-object reference | Which bytes/fields are canonical, how event ID maps to `ProofRecord.evidenceIds`, and whether verification needs uploaded bytes or stored bytes |
+| Adapter output | A typed outcome distinguishing valid, invalid, and unavailable/error, plus an opaque `ProofRecord`/hash/signature context where appropriate | Exact type, error codes, retryability, and whether hashes/signatures are returned or only checked |
+| Error handling | Invalid proof is a normal negative outcome; unavailable engine/storage is a separate operational failure. Never log key material or file bytes. | Exact failure taxonomy and whether operational failures should block persistence or be recorded as a separate attempt |
+| Pipeline point | After auth/ownership, schema and actual-file checks; before any downstream “trusted/verified” decision | Confirm whether Member 1 verification belongs in the same request or a later proof endpoint |
+
+The API currently exposes the validated `EvidenceEvent` and upload bytes to the service boundary, but the result type and persistence schema contain no crypto outcome. The adapter cannot be called safely until Member 1 confirms the contract and the project decides whether crypto outcomes are a separate record. This API's `status: validated` must not be interpreted as signature verification.
+
+If Member 1 returns a `ProofRecord`, this subsystem can consume its existing `evidenceHash`, `signature`, and `publicKey` values as opaque strings. Member 2 will not recompute or validate them.
 
 ### Member 3: validation result
 
 Consume `EvidenceValidationResult`: `id` is the persisted validation identifier, `eventId` and `evidenceReference` identify the submitted evidence, `status` is `validated` or `needs_review`, `valid` is the boolean convenience field, `issues` is the list of `{ field, code, message }`, and `validatorVersion`/`schemaVersion` identify rule versions. This is metadata/file validation only; it makes no issuer trust or credential lifecycle decision.
+
+**Schema coordination checklist for the SQL draft:**
+
+| Area | Required shape / policy |
+| --- | --- |
+| Table | `public.evidence_validation_results`, append-only history |
+| Columns | `id`, `actor_id`, nullable `event_id`, nullable `evidence_reference`, `schema_version`, `validator_version`, constrained `status`, JSON array `failure_reasons`, UUID `idempotency_key`, `created_at` |
+| Foreign keys | `actor_id → auth.users(id) ON DELETE RESTRICT`. No evidence FK is possible yet because this checkout has no evidence storage table; agree a stable evidence FK with Member 3 if one exists in their branch. |
+| Constraints | Positive schema version; bounded non-empty validator version; status in `validated/needs_review`; JSON array issues; unique `(actor_id, idempotency_key)` for atomic race prevention |
+| Indexes | `(actor_id, created_at DESC)` for owner history; partial evidence-reference index; `(status, created_at DESC)` for review queue |
+| RLS/read | Authenticated role can `SELECT` only rows where `actor_id = auth.uid()`; the API adds the same actor filter. Cross-owner reads return 404. |
+| Writes | Revoke table writes from `authenticated`; service role may `INSERT` (and `SELECT` for returned row). Keep service-role key server-only. Route validates token, candidate role, and ownership before inserting its derived actor ID. |
+| Mutation/history | No candidate `UPDATE`/`DELETE`; each distinct idempotency key adds a history row. Duplicate key races are resolved by the database unique constraint and returned as HTTP 409. |
+
+Member 3 approval is still required before this draft is moved to `supabase/migrations` or applied. The current branch has not confirmed whether Member 3 already has a candidate/evidence FK target or shared validation-result naming.
 
 ### Member 4: dashboard API
 
