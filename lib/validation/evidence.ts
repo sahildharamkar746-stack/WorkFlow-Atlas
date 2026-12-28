@@ -2,6 +2,7 @@ import type { EvidenceSubmission, EvidenceValidationResult, ValidationIssue } fr
 import { EVIDENCE_SCHEMA_VERSION } from "../../types/validation.ts";
 
 export const MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024;
+export const VALIDATOR_VERSION = "evidence-metadata-v1";
 export const ALLOWED_EVIDENCE_CONTENT_TYPES = new Set([
   "application/pdf",
   "image/jpeg",
@@ -19,6 +20,8 @@ export function validateEvidenceSubmission(input: unknown, now = new Date()): Ev
   const issues: ValidationIssue[] = [];
   const body = input && typeof input === "object" ? input as Record<string, unknown> : {};
   const event = body.event && typeof body.event === "object" ? body.event as Record<string, unknown> : {};
+
+  if (!nonEmpty(body.candidateId)) issues.push({ field: "candidateId", code: "required_field", message: "candidateId is required." });
 
   if (body.schemaVersion !== EVIDENCE_SCHEMA_VERSION) {
     issues.push({ field: "schemaVersion", code: "unsupported_schema_version", message: `schemaVersion must be ${EVIDENCE_SCHEMA_VERSION}.` });
@@ -52,9 +55,12 @@ export function validateEvidenceSubmission(input: unknown, now = new Date()): Ev
   }
 
   const eventId = nonEmpty(event.id) ? event.id : "unknown";
+  const evidenceReference = nonEmpty(event.evidenceReference) ? event.evidenceReference : undefined;
   return {
     eventId,
+    evidenceReference,
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
+    validatorVersion: VALIDATOR_VERSION,
     status: issues.length === 0 ? "validated" : "needs_review",
     valid: issues.length === 0,
     issues,

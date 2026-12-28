@@ -10,6 +10,8 @@ export interface EvidenceFileMetadata {
 
 export interface EvidenceSubmission {
   schemaVersion: number;
+  /** In this initial schema, candidateId is the authenticated Supabase user UUID. */
+  candidateId: string;
   event: EvidenceEvent;
   file?: EvidenceFileMetadata;
 }
@@ -31,8 +33,11 @@ export interface ValidationIssue {
 
 export interface EvidenceValidationResult {
   id?: string;
+  actorId?: string;
   eventId: string;
+  evidenceReference?: string;
   schemaVersion: number;
+  validatorVersion: string;
   status: EvidenceStatus;
   valid: boolean;
   issues: ValidationIssue[];
