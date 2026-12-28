@@ -1,5 +1,25 @@
 # Evidence validation API
 
+## Final contract checkpoint
+
+This review is based on local commit `a55f3eb` on `feature/evidence-validation` and the files available in this checkout. A fetch from `https://github.com/sahildharamkar746-stack/WorkFlow-Atlas.git` failed because `github.com` did not resolve. The cached refs show `main`, `feature/crypto-integration`, and `feature/frontend-dashboard` at `6cf3a0a`; `origin/feature/evidence-validation` is at `47390ea`. These are cached refs, not verified latest remote SHAs.
+
+| Finding | Classification | Evidence / consequence |
+| --- | --- | --- |
+| Shared `EvidenceEvent` and `ProofRecord` fields | **Confirmed** | Present in `types/evidence.ts`; this review does not alter them. |
+| API envelope, multipart upload shape, and validation response | **Confirmed** | Implemented by the validation routes and `types/validation.ts`; current route tests exercise them. |
+| API `EvidenceValidationResult` differs from shared `ValidationResult` | **Confirmed** | API result has issues/version/ownership fields; shared result has confidence/reasons. They need an explicit adapter or shared decision before consumers cast between them. |
+| `validated` means metadata/file checks passed only | **Confirmed** | Current validator does not call crypto, issuer trust, or credential verification. |
+| Supabase token validation, `app_metadata.role`, and candidate ID comparison | **Confirmed in code; production role provisioning Unverified** | Implementation checks Supabase Auth response and ignores client `user_metadata`; no live project/claim configuration was available. |
+| PostgREST validation table and RLS behavior | **Proposed / Unverified** | SQL exists only as a draft outside `supabase/migrations`; no database was available to apply or exercise it. |
+| Evidence-object FK and reference ownership | **Unverified** | No evidence-object table exists in the local branch. Latest Member 3 schema is unavailable, so the final FK target is unknown. |
+| Member 1 crypto adapter contract/readiness | **Blocked** | No adapter or infrastructure assessment is present in available refs. Exact canonicalization, proof input, output, and failure behavior need Member 1. |
+| Member 3 final schema decisions | **Blocked** | No Member 3 schema artifact is present in available refs, and remote fetch failed. The SQL remains a proposal pending their review. |
+| Live Supabase integration and RLS enforcement | **Unverified** | Route tests replace Auth/PostgREST responses; they do not exercise a real Supabase project. |
+| Local tests | **Confirmed** | The documented command currently reports 16 passing tests. |
+
+“Confirmed” refers to the local implementation or shared type file, not remote branch freshness or live deployment.
+
 ## Endpoint
 
 `POST /api/v1/evidence/validate` requires a Supabase access token and a UUID `Idempotency-Key` header. Supabase Auth validates token signature/expiration; candidate authorization uses the server-managed `app_metadata.role` (must be `candidate`) and requires the body `candidateId` to equal the authenticated user UUID. `user_metadata.role` and other client supplied role claims are ignored.
@@ -22,7 +42,7 @@ Supported types are PDF, JPEG, PNG, and plain text. Validation checks the actual
 
 ## Responses
 
-Valid submission returns HTTP 201. Invalid evidence is still recorded and returns HTTP 422 with `valid: false`, `status: "needs_review"`, and structured `issues`. Success and validation failure use `EvidenceValidationResult`:
+With the persistence table available, valid submission returns HTTP 201. Invalid evidence is recorded and returns HTTP 422 with `valid: false`, `status: "needs_review"`, and structured `issues`. Until the draft migration is approved and applied, PostgREST persistence is expected to fail with HTTP 503. Success and validation failure use `EvidenceValidationResult`:
 
 ```json
 {
@@ -70,7 +90,7 @@ These assumptions were found by comparing the implementation with `types/evidenc
 
 ### Member 1: cryptographic boundary
 
-No crypto adapter is present in this branch. The following is the required handoff proposal, not an implemented or Member 1-approved contract:
+**Blocked:** no crypto adapter or Member 1 infrastructure assessment is present in the available local refs. The following is a handoff proposal, not an implemented or Member 1-approved contract:
 
 | Boundary | Proposed data | Member 1 confirmation needed |
 | --- | --- | --- |
@@ -78,6 +98,8 @@ No crypto adapter is present in this branch. The following is the required hando
 | Adapter output | A typed outcome distinguishing valid, invalid, and unavailable/error, plus an opaque `ProofRecord`/hash/signature context where appropriate | Exact type, error codes, retryability, and whether hashes/signatures are returned or only checked |
 | Error handling | Invalid proof is a normal negative outcome; unavailable engine/storage is a separate operational failure. Never log key material or file bytes. | Exact failure taxonomy and whether operational failures should block persistence or be recorded as a separate attempt |
 | Pipeline point | After auth/ownership, schema and actual-file checks; before any downstream “trusted/verified” decision | Confirm whether Member 1 verification belongs in the same request or a later proof endpoint |
+
+The proposed output minimum is an outcome enum (`verified`, `invalid`, `unavailable`) plus a stable failure code for non-success outcomes; retryability and whether an updated/shared `ProofRecord` is returned remain Member 1 decisions. This is a proposed boundary only.
 
 The API currently exposes the validated `EvidenceEvent` and upload bytes to the service boundary, but the result type and persistence schema contain no crypto outcome. The adapter cannot be called safely until Member 1 confirms the contract and the project decides whether crypto outcomes are a separate record. This API's `status: validated` must not be interpreted as signature verification.
 
@@ -87,7 +109,7 @@ If Member 1 returns a `ProofRecord`, this subsystem can consume its existing `ev
 
 Consume `EvidenceValidationResult`: `id` is the persisted validation identifier, `eventId` and `evidenceReference` identify the submitted evidence, `status` is `validated` or `needs_review`, `valid` is the boolean convenience field, `issues` is the list of `{ field, code, message }`, and `validatorVersion`/`schemaVersion` identify rule versions. This is metadata/file validation only; it makes no issuer trust or credential lifecycle decision.
 
-**Schema coordination checklist for the SQL draft:**
+**Proposed schema coordination checklist for Member 3 review:**
 
 | Area | Required shape / policy |
 | --- | --- |
@@ -101,6 +123,27 @@ Consume `EvidenceValidationResult`: `id` is the persisted validation identifier,
 | Mutation/history | No candidate `UPDATE`/`DELETE`; each distinct idempotency key adds a history row. Duplicate key races are resolved by the database unique constraint and returned as HTTP 409. |
 
 Member 3 approval is still required before this draft is moved to `supabase/migrations` or applied. The current branch has not confirmed whether Member 3 already has a candidate/evidence FK target or shared validation-result naming.
+
+### Required changes before integration
+
+- **Blocked — Member 1:** confirm canonical bytes/fields, proof association, adapter input/output, errors, and whether verification is same-request or a separate endpoint. Then add an adapter without changing the metadata meaning of `EvidenceValidationResult` unless the shared contract owner approves a versioned extension.
+- **Blocked — Member 3:** confirm table naming, actor/candidate identity, whether an evidence-object FK exists, column compatibility, and RLS. Approve the draft before it enters the active migration directory. Test the migration and RLS against the actual Supabase/Postgres environment.
+- **Unverified — identity setup:** provision the candidate role in server-managed `app_metadata.role` and confirm production users have it. The local code correctly rejects users without that role.
+- **Unverified — evidence reference:** define whether `EvidenceEvent.evidenceReference` is a storage object ID, a URI, or another stable key; confirm candidate ownership of the referenced object and decide whether it needs an FK.
+- **Proposed — contract mapping:** Member 3/contract owner should decide whether the API result maps to shared `ValidationResult` or remains a distinct transport/persistence type. Do not map `issues` to `reasons` or invent a confidence score without an agreed rule.
+- **Unverified — Member 4 consumer:** validate the documented multipart form and response/error shapes against the actual dashboard implementation when its branch is available.
+
+## Test coverage and gaps
+
+The local suite covers metadata and required fields, genuine supported file examples, incorrect signatures, MIME/extension mismatch, malformed/truncated files, actual size enforcement, authenticated role/ownership checks, PostgREST route behavior, duplicate conflict handling, persistence failure, and owner-scoped GET query construction.
+
+**Unverified gaps:**
+
+- Supabase Auth expiration and role claims were represented by mocked responses; no live token or role configuration was tested.
+- Unique-key concurrency and RLS were represented by mocked PostgREST behavior; no live database race or cross-user RLS query was run.
+- No evidence-storage integration checks that the uploaded bytes correspond to `evidenceReference` or persist the upload. The endpoint validates bytes and persists the validation result only.
+- File checks are signature/basic-structure checks, not full parsers or malware scanning.
+- No crypto-adapter tests exist because Member 1's contract is blocked.
 
 ### Member 4: dashboard API
 
