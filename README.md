@@ -43,9 +43,25 @@ Frontend types are exported from `types/evidence-api.ts` and `types/evidence.ts`
 }
 ```
 
-`persona` is `genuine`, `padded`, or `scripted`. `eventType` is `task_completed`, `workflow_built`, `bug_resolved`, or `artifact_produced`. `source` is `synthetic` or `rings`. The timestamp must include a timezone. Duration must be a positive integer. Title, description, and reference are trimmed and must be nonempty, with maximum lengths of 200, 4000, and 2048 characters respectively. Additional fields are rejected.
+`persona` is `genuine`, `padded`, or `scripted`. `eventType` is `task_completed`, `workflow_built`, `bug_resolved`, or `artifact_produced`. `source` is `synthetic` or `rings`. The timestamp must include a timezone. Duration must be an integer from 1 through 2147483647. Title, description, and reference are trimmed and must be nonempty, with maximum lengths of 200, 4000, and 2048 characters respectively. Additional fields are rejected.
 
-Returns `201` with an `EvidenceResponse` containing the created `EvidenceEvent` under `data`.
+Returns `201` with an `EvidenceResponse` containing the created `EvidenceEvent` under `data`. The response includes the generated `id` and a UTC timestamp. For example
+
+```json
+{
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "persona": "genuine",
+    "eventType": "task_completed",
+    "title": "Completed task",
+    "description": "Finished the weekly report",
+    "timestamp": "2026-12-27T10:00:00.000Z",
+    "durationMinutes": 30,
+    "source": "synthetic",
+    "evidenceReference": "report-1"
+  }
+}
+```
 
 ### List events
 
@@ -58,7 +74,7 @@ Returns `201` with an `EvidenceResponse` containing the created `EvidenceEvent` 
 }
 ```
 
-`limit` defaults to 50 and must be between 1 and 100. `offset` defaults to 0 and must be a nonnegative integer. Events are ordered by timestamp descending, then ID descending. `total` is the number of matching events before pagination.
+`limit` defaults to 50 and must be between 1 and 100. `offset` defaults to 0 and must be a nonnegative integer within the JavaScript safe integer range, with room for the page size. Events are ordered by timestamp descending, then ID descending. `total` is the number of events before pagination. A page beyond the end returns an empty `data` array.
 
 ### Retrieve an event
 
@@ -67,3 +83,9 @@ Returns `201` with an `EvidenceResponse` containing the created `EvidenceEvent` 
 ### Errors
 
 Errors have the `EvidenceApiError` shape. Invalid JSON, fields, pagination, or UUIDs return `400` with code `INVALID_REQUEST`. Missing events return `404` with `NOT_FOUND`. Persistence failures return `500` with `INTERNAL_ERROR`. Field validation errors may include an `issues` array with `field` and `message` entries.
+
+## Integration dependencies
+
+The API request and response types live in `types/evidence-api.ts` and `types/evidence.ts`. Runtime input rules live in `lib/validation/evidence.ts`. Changes to accepted values or field constraints need coordination with the validation owner. The contract tests check the parsed TypeScript shape and representative values.
+
+The repository maps camelCase API fields to the `evidence_events` columns in the migration above. Changes to columns, allowed values, or database constraints need agreement with the database owner before migration. The repository converts stored timestamps to UTC for responses. Unit tests exercise the adapter with a mocked Supabase client and do not establish compatibility with an unreviewed schema change.
