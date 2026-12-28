@@ -1,5 +1,7 @@
 # Evidence validation API
 
+This document describes the implemented runtime behavior. For the field-by-field shared-type review, current-versus-proposed contract decisions, and owner approvals, see [evidence-contract-alignment.md](evidence-contract-alignment.md). Proposals in that alignment document are not implemented unless noted as confirmed.
+
 ## Final contract checkpoint
 
 This review is based on local commit `a55f3eb` on `feature/evidence-validation` and the files available in this checkout. A fetch from `https://github.com/sahildharamkar746-stack/WorkFlow-Atlas.git` failed because `github.com` did not resolve. The cached refs show `main`, `feature/crypto-integration`, and `feature/frontend-dashboard` at `6cf3a0a`; `origin/feature/evidence-validation` is at `47390ea`. These are cached refs, not verified latest remote SHAs.
