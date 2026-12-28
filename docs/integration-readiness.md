@@ -1,21 +1,23 @@
 # Evidence integration readiness
 
-This document records the compatibility review of Member 1's `3fdff07` implementation and Member 2's `feature/evidence-validation` at `47390ea`. It describes the implementations as reviewed. Proposed decisions remain subject to team agreement.
+This document records the compatibility review of Member 1's `3fdff07` implementation and the accessible Member 2 implementation at `47390ea`. Member 2's supplied review describes `a55f3eb`, which was unavailable locally and through GitHub during this review. Findings from that review are labeled as supplied below. Proposed decisions remain subject to team agreement.
 
 ## Current responsibilities
 
-| Endpoint | Owner | Current behavior |
+| Endpoint | Owner | Behavior in inspected code |
 | --- | --- | --- |
 | `POST /api/evidence` | Member 1 | Accepts a flat evidence creation request and returns `201` with `{ data: EvidenceEvent }`. The server assigns the ID. |
 | `GET /api/evidence` | Member 1 | Lists stored events with `limit` and `offset`. Returns `{ data, pagination: { limit, offset, total } }`. |
 | `GET /api/evidence/{id}` | Member 1 | Retrieves a stored event by UUID. Returns `{ data: EvidenceEvent }` or `404` if absent. |
 | `POST /api/v1/evidence/validate` | Member 2 | Accepts a versioned submission with candidate ID, nested event, and optional file metadata. Returns a persisted `EvidenceValidationResult` directly with `201` for valid metadata or `422` for validation issues when its database dependency is available. |
 
-Member 1's routes return `EvidenceApiError` under `error` for invalid requests, missing records, and persistence failures. Member 2's validation route has its own HTTP contract, including an authenticated request and an idempotency key. Its `422` response contains a validation result, which clients should handle separately from an HTTP error envelope. Validation results describe metadata validation only.
+Member 1's routes return `EvidenceApiError` under `error` for invalid requests, missing records, and persistence failures. Member 2's validation route has its own HTTP contract, including an authenticated request and an idempotency key in the inspected version. Its `422` response contains a validation result, which clients should handle separately from an HTTP error envelope. The supplied review describes the scope of `validated` as metadata and file checks.
 
-The validation endpoint does not create an `evidence_events` record. The sequence for creating an event and submitting it for validation remains undecided.
+The inspected validation endpoint does not create an `evidence_events` record. The sequence for creating an event and submitting it for validation remains undecided.
 
-## Confirmed compatibility findings
+## Compatibility findings from inspected code
+
+The following findings describe the accessible `47390ea` implementation. They have not been independently verified against `a55f3eb`.
 
 | Area | Finding |
 | --- | --- |
@@ -31,6 +33,30 @@ The validation endpoint does not create an `evidence_events` record. The sequenc
 | Test and TypeScript setup | Member 1 uses Vitest and extensionless imports. Member 2's tests use `node:test` and its imports include `.ts` extensions. The combined test runner and TypeScript settings need verification. |
 
 Member 2's example in `docs/evidence-validation.md` omits `candidateId`, although the submission contract and accompanying text require it. Include it in the example when the owners update that documentation.
+
+## Evidence submission relationship
+
+In the inspected types, `EvidenceEvent` describes the shared event fields. Member 1's `CreateEvidenceRequest` omits `id`, and creation returns the event under `data` with a generated ID. Member 2's `EvidenceSubmission` wraps an `EvidenceEvent` with `schemaVersion` and `candidateId`, with optional file metadata in the inspected version. Member 2's supplied review confirms the wrapper relationship.
+
+The supplied review describes `evidenceReference` as a client-supplied string. It does not establish an association with a stored file. The creation request has no candidate field or file bytes.
+
+## Evidence ID mapping
+
+**Proposed handoff requiring team approval** — use `data.id` from `POST /api/evidence` as `event.id` in the validation submission. Member 1 generates a UUID and its retrieval route expects a UUID. The inspected Member 2 validator accepts any nonempty event ID.
+
+The team still needs to decide whether validation must refer to an existing event, how candidate association is represented, and how to handle missing or mismatched IDs. No cross-endpoint mapping is established by the current contracts.
+
+## Validation response differences
+
+The inspected shared `ValidationResult` has `eventId`, `status`, `confidence`, and `reasons`. The API's `EvidenceValidationResult` has `eventId`, `status`, `valid`, `issues`, `schemaVersion`, `validatorVersion`, and `createdAt`, with optional `id`, `actorId`, and `evidenceReference`. The supplied review confirms these result types differ.
+
+The API result provides structured issues with field, code, and message. It does not provide the shared result's `confidence` or `reasons` fields. Clients should not substitute one type for the other. Member 2's supplied review states that `validated` means metadata and file checks passed. Any future conversion between result types needs an agreed mapping.
+
+## Multipart handling
+
+Member 2's supplied review reports that actual file bytes arrive through multipart data. The accessible `47390ea` documentation describes JSON and optional file metadata. The newer multipart implementation could not be inspected.
+
+Confirm the multipart field names, how the submission is encoded, whether a file is optional, accepted media types and byte limits, and error responses with Member 2. The exact field names and current limits are unverified. Also confirm how uploaded bytes are associated with `evidenceReference` and which component owns the stored file lifecycle. Member 1's current creation endpoint accepts JSON only.
 
 ## Proposed module ownership
 
@@ -52,12 +78,33 @@ These are proposed names. Both branches still use `lib/validation/evidence.ts` a
 
 No shared types or endpoint behavior are changed by this document.
 
-## Database dependencies
+## Member 3 dependencies
 
 Member 1's migration creates `evidence_events` with a UUID primary key and the fields in the creation request. It has no candidate association. Member 2's documentation proposes an additive `evidence_validation_results` table with a text `event_id` and an actor reference. Its proposal is not an approved Member 3 schema.
 
 Member 3's final proposal was not available in the reviewed branches. Before any schema work, obtain Member 3's decision on the table shape, event ID type and relationship, candidate association, and ownership of validation history. Confirm whether the proposed text ID should reference the UUID in `evidence_events` or serve a different purpose. Do not apply the proposal or alter the existing migration until the owners agree.
 
-## Integration checkpoint
+Also confirm which fields identify stored file objects, how they relate to `evidenceReference`, and who owns file and validation-record lifecycle decisions. No storage schema or relationship is assumed here.
 
-After agreement, coordinate the module names and imports, reconcile the test runners, and check the combined TypeScript configuration. Verify creation, retrieval, validation responses, and the agreed persistence relationship with synthetic data. Run TypeScript checks, the combined tests, and the production build before considering the branch ready for integration into `main`.
+## Proposed handoff
+
+The following sequence requires team approval.
+
+1. Create an event with Member 1's JSON API and receive the stored event and its UUID.
+2. Use that event in Member 2's validation submission with the agreed candidate association and schema version.
+3. Submit the event and any file using the multipart contract confirmed by Member 2.
+4. Handle the validation result and HTTP errors according to the agreed response contract.
+5. Confirm the relationship between stored events, files, and validation results with Member 3.
+
+This sequence leaves open how to handle a stored event when validation fails or a submission is retried. Resolve those cases before adopting the handoff.
+
+## Integration checklist
+
+- [ ] Obtain access to `a55f3eb` or a newer agreed commit and verify the supplied review against the implementation.
+- [ ] Agree on event ID mapping, candidate association, accepted values, and retry behavior.
+- [ ] Confirm multipart field names, encoding, limits, file association, and error responses with Member 2.
+- [ ] Agree how clients handle each response type and validation status.
+- [ ] Obtain Member 3's approval for the schema and persistence relationships.
+- [ ] Coordinate validation module names and imports, and reconcile test runners and TypeScript settings.
+- [ ] Verify creation, retrieval, validation responses, and the agreed persistence relationship with synthetic data.
+- [ ] Run TypeScript checks, combined tests, and the production build before integration into `main`.
