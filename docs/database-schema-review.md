@@ -1,93 +1,124 @@
-# WorkProof Atlas Database Architecture and Schema Review
+# WorkProof Atlas Database Decision Register
 
-## Revision 2
+## Final review register
 
-Updated following Member 1's latest technical recommendation. Proposed changes remain subject to approval. No migrations have been created or applied.
+### Decision labels
 
-## 1. Confirmed by existing implementation
+- **Confirmed** records behavior observed in the inspected source or a reported Member 1 finding.
+- **Recommended** identifies a proposed design or rollout method.
+- **Requires team approval** identifies a decision that remains open. Member 2 and security decisions remain pending.
 
-The inspected local tracking refs are Member 1's `origin/feature/crypto-integration` at `e98ec68` and Member 2's `origin/feature/evidence-validation` at `47390ea`. The schema branch starts from shared types and documentation. Remote freshness of the member refs has not been rechecked for this revision.
+This register follows the reported completion of Member 1's compatibility review of `813d74273abef1ff8a524406815939942447f3a5`. It records implementation evidence and recommendations for team approval. No approval to implement migrations has been recorded.
 
-- Member 1's migration defines `evidence_events.id` as a generated UUID primary key. It has required persona, event type, title, description, timestamp, positive integer duration, source and evidence reference. It indexes `(timestamp desc, id desc)`. It has no candidate or actor foreign keys.
-- Member 1's repository creates events and lists or retrieves them. Its response uses the shared `EvidenceEvent` shape.
-- Member 2's submission uses a candidate UUID associated with the account and accepts a text event ID. Its proposed result table records an actor UUID, nullable text event ID and reference, versions, status, structured reasons, an idempotency key and creation time. The SQL is documented as a proposal. The repository does not resolve a foreign key to Member 1's event table.
-- Member 2 permits zero duration and accepts nonempty text IDs such as `evt-1`. Member 1 requires positive duration and generates UUIDs. Member 2 emits `validated` or `needs_review`; the shared status type also includes `suspicious`.
-- `evidenceReference` is a string in the existing contract. Neither inspected implementation establishes it as a stored object identifier. Member 2 accepts optional file metadata and does not persist it with the result.
-- Member 1's existing list response contains `data` and `pagination` with `limit`, `offset` and `total`. Candidate filtering and ownership columns are proposed additions.
+## 1. Confirmed compatibility findings
 
-Member 1's latest recommendation distinguishes candidate ownership from actor identity and confirms delegated submissions are currently unsupported. The following design reflects that recommendation. These changes are not present in the inspected implementation.
+The inspected Member 1 implementation at local tracking ref `e98ec68` generates UUID event IDs, stores a required descriptive/external reference string and lists events in descending timestamp/ID order. Its migration has no candidate or actor foreign keys. Its list response contains `data` and `pagination: { limit, offset, total }`.
 
-## 2. Recommended but awaiting approval
+Member 1's reported recommendation distinguishes candidate ownership from actor identity, excludes delegated submissions for now, retains nullable historical ownership and keeps file registration separate from reference text. Candidate filtering and the candidate history index are proposed changes. They are not present in the inspected implementation.
 
-### Ownership and legacy records
+The inspected Member 2 ref `47390ea` accepts text event IDs and proposes separate validation persistence. A resolved event foreign key is not implemented there. Local refs were used for this assessment. Remote freshness and live database state have not been verified for this register.
 
-Use `candidate_id uuid` for the account that owns the event and `actor_id uuid` for the account associated with its submission. Propose separate foreign keys to `auth.users(id)` while no separate candidate entity exists. Delegated submissions are currently unsupported. For new self-submissions both values are expected to identify the same account. Any future delegation or actor semantics for later edits require a separate decision.
+## 2. Ownership decisions awaiting approval
 
-Add both columns as nullable for the transition. Historical records retain NULL for unknown ownership. Do not infer ownership from persona, reference text or an arbitrary account. Require a candidate and actor for new self-submissions once compatible writers are deployed. Keep unresolved legacy rows in an explicit reconciliation inventory. Enforce global non-null constraints only after verified backfill or an approved legacy exception strategy.
+**Recommended** — The following ownership model requires team approval.
 
-Retain the existing event UUID primary key and field constraints. Propose RESTRICT on account references until account deletion and retention requirements are approved.
+| Decision | Recommendation | Approval needed |
+|---|---|---|
+| Candidate | `candidate_id uuid` identifies the owner. Propose an account FK to `auth.users(id)` while no separate candidate entity exists. | Team identity model |
+| Actor | `actor_id uuid` identifies the submitting account. For new self-submissions, candidate and actor identify the same account. Delegation remains unsupported. | Team submission contract and semantics for later edits |
+| Legacy rows | Leave unknown ownership NULL. Backfill only from verified mappings. Keep unresolved rows in a reconciliation inventory. | Data owner approval of mappings and exceptions |
+| Deletion | Propose RESTRICT for referenced accounts until retention and account deletion requirements are agreed. | Team retention decision |
 
-### Candidate history
+Require ownership for new self-submissions once compatible writers are deployed. Do not impose global non-null constraints while unresolved legacy records remain without an approved exception strategy.
 
-Make candidate-specific filtering optional. When supplied, apply candidate equality to both the result query and its total count. Return the existing `{ data, pagination: { limit, offset, total } }` envelope unchanged. When omitted, preserve the existing listing contract. Historical rows with NULL candidate IDs do not match candidate-specific results and remain available for separate reconciliation.
+## 3. Candidate filter and pagination
 
-Use the proposed `(candidate_id, timestamp desc, id desc)` index for candidate history. Keep stable timestamp/ID ordering and the existing global ordering index. Any future cursor interface requires a separate contract decision.
+**Confirmed** — The existing query validation accepts limit and offset. The repository orders by timestamp and ID, requests an exact count, and handles an out-of-range offset by checking the count before returning an empty page. The response envelope is `{ data, pagination: { limit, offset, total } }`.
 
-### Canonical IDs and references
+**Recommended** — Add optional `candidateId` to query validation as a UUID, with invalid values returning the existing invalid-request response. Pass the parsed value through the repository contract. Apply the same candidate equality predicate to the page query, exact total count and any fallback count query. On the existing out-of-range response (`PGRST103`), return an empty page only when the filtered count confirms the offset is at or beyond the total. Propagate other failures. Keep limit, offset, ordering and the response envelope unchanged.
 
-Treat the event UUID as the canonical database ID. Preserve submitted text in a separate nullable `submitted_event_id text` field on validation attempts. Resolve a nullable `event_id uuid` foreign key only when the identifier corresponds to the intended event. Never force arbitrary text into a UUID. If external identifiers need stable lookup, agree on a source-qualified mapping and uniqueness rule before introducing one.
+**Recommended** — Candidate history and unfiltered listing behavior
 
-Keep `evidence_reference` as descriptive or external text. Do not reinterpret it as a bucket path or file primary key. Registered files are separate records connected through an explicit `event_id` foreign key. Never infer file registration or ownership from reference text.
+- Candidate filtering is optional. When supplied, apply the same candidate predicate to the page and total count. NULL ownership never matches a candidate.
+- Preserve the existing `{ data, pagination: { limit, offset, total } }` envelope, defaults and ordering when the filter is omitted.
+- Use the proposed `(candidate_id, timestamp desc, id desc)` index for candidate history. Retain the global timestamp/ID index.
+- Without `candidateId`, retain the existing unfiltered query, count and fallback behavior. NULL ownership never matches a candidate.
+- **Requires team approval** — Confirm the query parameter and repository contract with Member 1. Cursor pagination would require a separate decision.
 
-### Proposed tables and constraints
+## 4. Files and lifecycle
 
-Names and constraints below require team approval.
+**Confirmed** — The inspected reference is text. The existing implementation does not establish a registered-file relationship.
 
-| Entity | Proposed definition |
+**Recommended** — Keep `evidence_reference` as descriptive or external text. Give registered files their own UUID and an explicit event FK. Do not infer file associations from the reference.
+
+**Recommended** — The following lifecycle choices require team approval.
+
+| Decision | Recommendation and open question |
 |---|---|
-| `evidence_events` | Retain existing UUID PK, required fields and checks. Add nullable `candidate_id` and `actor_id` UUID account FKs during transition. Add the candidate history index described above. |
-| `evidence_files` | Generated UUID PK, required `event_id` UUID FK, required nonempty `bucket` and `object_key` text, required file name and content type text, nonnegative `size_bytes bigint`, optional digest, required creation timestamptz defaulting to now. Index `event_id`. Unique `(bucket, object_key)` if each object belongs to one event. |
-| `evidence_validation_results` | Generated UUID PK, required actor UUID account FK, nullable event UUID FK, nullable submitted event ID and reference text, positive integer schema version, nonempty validator version, constrained status text, required JSON array of issues, required UUID idempotency key and creation timestamptz defaulting to now. Unique `(actor_id, idempotency_key)`. Index `(actor_id, created_at desc)` and `(event_id, created_at desc)`. |
+| Cardinality | Start with one event to many files. A unique `(bucket, object_key)` would assign each stored object to one file record. Approve whether this restriction is appropriate. |
+| Sharing | If an object can be attached to multiple events, separate objects from event associations and use a composite key for the association. Decide ownership across associations first. |
+| Replacement | Prefer a new file record for a replacement to preserve historical references. Confirm whether a supersession link is required and how old objects are retained. |
+| Deletion and retention | Propose RESTRICT for file-to-event references. Agree retention periods, account deletion and object removal responsibility. Reconcile partial database and object operations before declaring removal complete. |
 
-One event may have many files and many validation attempts. An attempt may have no resolved event. Propose RESTRICT for referenced accounts and events to preserve history. If event deletion with retained results is required, consider SET NULL on the result FK while retaining the submitted identifier. This requires approval.
+**Recommended** — Persist pending removal in a separate durable file-removal job record linked to the file ID, with a unique active job per file, state, attempt count and timestamps. Retain the object location needed for reconciliation until removal is confirmed. Record failures and retries there. If the file row must survive for audit, retain it after removal with a lifecycle state. A file-row state alone is an alternative if a separate job history is unnecessary.
 
-### File ownership and lifecycle
+**Requires team approval** — Choose the removal-state model, retention periods and responsibility for retries. Decide between one file record per object with a single event FK and a separate object table with an event/file association keyed by the pair. For validation attempts, choose no file link, a nullable file FK for one file, or an attempt/file association for multiple files. Member 2 must confirm the required attempt semantics before any link is adopted.
 
-Initially associate each stored object with one event, with candidate ownership derived from that event. This is a proposal and does not establish the storage access policy. If sharing is required, separate stored objects from event associations and give the association a composite primary key. Decide how ownership and retention work across all associations before enabling sharing.
+File metadata and stored object existence remain separate concerns. Storage access policy is pending independent review.
 
-Propose RESTRICT on file-to-event deletion until a retention workflow is approved. Database row deletion and object deletion can fail independently. Track pending removal and reconcile incomplete operations before declaring removal complete. Agree on retention periods, account deletion, file replacement and historical validation references before rollout.
+## 5. Validation persistence reserved for Member 2
 
-### Rollout and backfill acceptance
+**Requires team approval** — Member 2 must confirm the contract before a persistence design is selected.
 
-1. Obtain approval and inventory the deployed schema, existing row counts and reliable ownership mappings. Rehearse with synthetic records in an isolated environment.
-2. Add nullable ownership columns and new tables and indexes without removing existing fields. Preserve event IDs and opaque references.
-3. Backfill in bounded, repeatable batches using only verified mappings. Record counts of mapped, unresolved and failed rows. Do not assign synthetic owners to real legacy records.
-4. Deploy compatible application mappings when approved. Reconcile old and new reads and writes before switching consumers. Introduce new-record requirements only when writers support them.
-5. Accept the backfill when total event counts and IDs match the baseline, every populated FK resolves, mapped plus unresolved counts reconcile to the baseline with no failed rows, repeated batches cause no duplicate records, and representative candidate histories have stable ordering and exclude unresolved rows.
-6. Record unresolved exceptions and obtain explicit approval for their disposition. Apply global non-null requirements only if no unresolved rows remain or an approved alternative has been selected. Obtain independent security review before enabling new paths.
+The following decisions remain open. No final contract is inferred from the proposed SQL.
 
-### Rollback
+- Does validation require an existing event, or can it precede event creation? How should missing, malformed or external IDs be retained?
+- Confirm canonical UUID linkage and separate submitted text identifiers. A nullable event FK is recommended only for resolved events.
+- Confirm status vocabulary, `valid` derivation, issue structure and `issues` versus `failure_reasons` mapping.
+- Align duration, text and timestamp rules with Member 1. Decide whether schema version means submitted or supported version.
+- Decide whether a result retains file metadata or a durable file ID.
+- Confirm idempotency, retry and revalidation semantics, including version changes and duplicate-key responses.
+- Confirm retention of failed incomplete submissions and behavior when an event is deleted.
 
-Stop the rollout and return consumers to the previous compatible contract. Retain additive tables, columns and writes made after cutover. Reconcile new records and backfill checkpoints before resuming. Do not drop data as part of routine rollback. Any later removal requires a verified export and separate approval. Reconcile external object operations independently.
+## 6. Concurrent writes during backfill
 
-## 3. Requires Member 2 confirmation
+**Confirmed** — Event `timestamp` is supplied by the client. The inspected event migration has no database insertion timestamp, so it cannot establish a historical insertion boundary by itself.
 
-- Must validation follow event creation, or may it precede it? How should missing, malformed and external IDs be represented?
-- Confirm candidate versus actor semantics and the canonical UUID and submitted text ID mapping.
-- Confirm status vocabulary, the meaning of `valid`, issue structure, and whether the persisted JSON column should be `issues` or `failure_reasons`.
-- Align duration, text length and timestamp rules with Member 1. Confirm whether the stored schema version represents the submitted version or the supported version.
-- Decide whether an attempt must retain file metadata or a durable file ID.
-- Confirm idempotency behavior, including repeated keys, retries and revalidation with a new validator version. The inspected proposal returns 409 for a duplicate actor/key pair.
-- Confirm the retention of failed attempts with incomplete submissions and the treatment of historical results after event deletion.
+**Recommended** — Establish a consistent database snapshot and record a corresponding database change-stream position or equivalent durable change-log boundary. Where insertion metadata exists, use the database-generated insertion time to inventory rows. For future rows, consider a database-generated `inserted_at timestamptz`. Use the snapshot and change position to establish the authoritative boundary. Do not invent insertion times for legacy rows or use event timestamps as the backfill watermark. A database timestamp alone is not a commit-order guarantee.
 
-## 4. Requires security review
+Capture inserts, updates and deletes from the snapshot boundary through cutover, including deletion identifiers. Reconcile changes by event ID and commit order. Recheck ownership against current row state before writing. Skip deleted rows, preserve newer values and queue conflicting mappings for review. If a consistent snapshot and change capture cannot be established, require an approved write pause or equivalent reconciliation procedure before cutover.
 
-Candidate-owned RLS, authorized writes, service-role boundaries and storage access policies remain explicit security-review blockers. No policies are defined or verified here. Supabase policy behavior has not been tested. Obtain independent review before implementation.
+**Recommended** — Rollout sequence for approval
 
-## 5. Member 1 recommendation
+1. Inventory the deployed schema and establish a baseline of IDs and ownership mapping coverage. Rehearse on synthetic data.
+2. Add nullable ownership columns and supporting structures without removing existing fields. Deploy compatible writers that populate ownership for new events before starting the backfill. Account for any remaining old writers before cutover.
+3. Backfill the snapshot in bounded, resumable batches using verified mappings. Update only rows whose relevant ownership fields remain NULL. Use conditional updates to avoid overwriting concurrent writes. Record checkpoints and conflicts for reconciliation. Enforce one ownership value per event row and unique association keys for any file links. Use atomic conflict handling on those keys so reruns cannot duplicate links. Treat conflicting mappings as exceptions.
+4. Recheck rows changed or inserted during the backfill window. Reconcile current IDs and counts against the baseline plus recorded concurrent changes. Resolve conflicts and retry failures before switching reads.
+5. Accept when populated FKs resolve, no ownership was overwritten, mapped and unresolved counts reconcile, reruns are idempotent, and candidate histories exclude NULL owners with stable ordering and correct totals.
+6. Keep unresolved ownership nullable. Enforce requirements for new writes only after compatible writers are in place. Consider global non-null constraints only after exceptions are resolved or an approved alternative is documented.
 
-The recommendation is reflected in the proposed ownership, legacy handling, reference semantics, explicit file relationships and optional listing filter above. Canonical UUID mapping for external identifiers, file sharing and retention, and rollout details remain subject to team approval.
+**Requires team approval** — Select the snapshot/change-capture mechanism, retention window and cutover boundary. Verify that replay covers concurrent inserts, updates and deletions and that repeated batches produce no duplicate associations. Reconcile baseline plus changes against current IDs and counts before accepting the backfill.
 
-## Verification and approval gate
+**Recommended** — Rollback returns consumers to the prior compatible contract while retaining additive data and post-cutover writes. Reconcile new records and checkpoints before resuming. Any later removal requires a verified export and separate approval.
 
-Earlier review ran Member 1's existing tests with 19 passing and five Member 2 metadata tests with five passing. Other Member 2 tests and Supabase tests were not run. No live database schema was inspected. This revision is documentation only. Wait for team approval before implementing migrations or changing shared types.
+## 7. Security-review blockers
+
+**Requires team approval** — Independent security review remains outstanding.
+
+Candidate-owned RLS, authorized writes, service-role boundaries and storage access policies require independent security review. No policies are defined or verified here. Supabase policy behavior has not been tested. These blockers must be resolved before enabling the proposed paths.
+
+## 8. Required approvals before migrations
+
+**Requires team approval** — Record the following decisions before implementation.
+
+- **Member 1 and team** — confirm the ownership and actor contract, unsupported delegation, optional filter and unchanged pagination envelope, canonical IDs and reference semantics.
+- **Data owner and team** — approve legacy mapping evidence, unresolved-row handling, file cardinality, sharing, replacement, deletion and retention.
+- **Member 2** — confirm validation linkage, status and issue schema, version semantics, idempotency, failed-attempt retention and file association decisions.
+- **Security reviewer** — independently approve the outstanding RLS, service-role and storage requirements.
+- **Migration owner and team** — approve the additive rollout, concurrent-write strategy, backfill acceptance criteria, rollback and cutover gates.
+
+No migration may be treated as approved by this register alone. Record each approval and any exceptions before implementation.
+
+## Verification
+
+The earlier review ran Member 1's existing tests with 19 passing and five Member 2 metadata tests with five passing. Other Member 2 tests and Supabase tests were not run. No live database schema was inspected. This register changes documentation only.
