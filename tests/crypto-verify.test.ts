@@ -7,7 +7,12 @@ import {
   type KeyObject,
 } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { CanonicalizationError, canonicalizeJson, canonicalizeToUtf8Bytes } from "@/lib/crypto/canonicalize";
+import {
+  CanonicalizationByteLimitError,
+  CanonicalizationError,
+  canonicalizeJson,
+  canonicalizeToUtf8Bytes,
+} from "@/lib/crypto/canonicalize";
 import {
   computeEvidenceDigest,
   computeProofArtifactDigest,
@@ -17,6 +22,8 @@ import {
 import type { KeyRecord, KeyResolver } from "@/lib/crypto/key-resolver";
 import { buildSignedEvidenceMessageV1, verifyEvidenceProof } from "@/lib/crypto/verify";
 import {
+  MAX_PROOF_EVENTS,
+  MAX_PROOF_PAYLOAD_UTF8_BYTES,
   PROOF_ARTIFACT_DOMAIN_SEPARATOR,
   PROOF_MESSAGE_DOMAIN_SEPARATOR,
   type CryptoVerificationInput,
@@ -1049,6 +1056,254 @@ describe("Key lifecycle and historical timestamp policy", () => {
     );
     assertResultInvariants(activeBeforeNotBefore);
     expect(activeBeforeNotBefore.errorCode).toBe("KEY_NOT_YET_VALID");
+  });
+
+  it("enforces rotation and grace cutoffs after a rotated key transitions to expired and across revoked+expired states", async () => {
+    const expiredRotated = makeEd25519KeyPair("key-rotated-then-expired", {
+      status: "expired",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      rotatedAt: "2026-06-01T00:00:00.000Z",
+      notAfter: "2026-08-01T00:00:00.000Z",
+    });
+    const expiredWithGrace = makeEd25519KeyPair("key-rotated-grace-expired", {
+      status: "expired",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      rotatedAt: "2026-06-01T00:00:00.000Z",
+      graceUntil: "2026-06-15T00:00:00.000Z",
+      notAfter: "2026-08-01T00:00:00.000Z",
+    });
+    const expiredBeforeGrace = makeEd25519KeyPair("key-expired-before-grace", {
+      status: "expired",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      rotatedAt: "2026-06-01T00:00:00.000Z",
+      notAfter: "2026-06-10T00:00:00.000Z",
+      graceUntil: "2026-06-15T00:00:00.000Z",
+    });
+    const compromisedExpiredRotated = makeEd25519KeyPair("key-revoked-compromised-expired", {
+      status: "revoked",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      rotatedAt: "2026-06-01T00:00:00.000Z",
+      revokedAt: "2026-07-01T00:00:00.000Z",
+      notAfter: "2026-08-01T00:00:00.000Z",
+      revocationReason: "compromise",
+    });
+    const cessationExpiredRotated = makeEd25519KeyPair("key-revoked-cessation-expired", {
+      status: "revoked",
+      notBefore: "2026-01-01T00:00:00.000Z",
+      rotatedAt: "2026-06-01T00:00:00.000Z",
+      revokedAt: "2026-07-01T00:00:00.000Z",
+      notAfter: "2026-08-01T00:00:00.000Z",
+      revocationReason: "cessation",
+    });
+    const invalidGraceWithoutRotatedAt: KeyRecord = {
+      ...expiredRotated.record,
+      keyId: "key-grace-without-rotated",
+      rotatedAt: undefined,
+      graceUntil: "2026-06-15T00:00:00.000Z",
+    };
+
+    const resolver = createTestKeyResolver([
+      expiredRotated.record,
+      expiredWithGrace.record,
+      expiredBeforeGrace.record,
+      compromisedExpiredRotated.record,
+      cessationExpiredRotated.record,
+      invalidGraceWithoutRotatedAt,
+    ]);
+    const now = new Date("2026-12-28T12:00:00.000Z");
+
+    // 1. Expired key with rotatedAt (no graceUntil): before/at rotatedAt pass; after rotatedAt fails KEY_ROTATED; after notAfter fails KEY_EXPIRED
+    const signedExpRot = signProof({ keyId: expiredRotated.keyId, privateKey: expiredRotated.privateKey });
+    for (const [recordedAt, expectedVerified, expectedCode] of [
+      ["2026-05-31T23:59:59.999Z", true, undefined],
+      ["2026-06-01T00:00:00.000Z", true, undefined],
+      ["2026-06-01T00:00:00.001Z", false, "KEY_ROTATED"],
+      ["2026-07-01T00:00:00.000Z", false, "KEY_ROTATED"],
+      ["2026-08-01T00:00:00.001Z", false, "KEY_EXPIRED"],
+    ] as const) {
+      const res = await verifyEvidenceProof(signedExpRot.input, {
+        keyResolver: resolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt },
+      });
+      assertResultInvariants(res);
+      expect(res.verified).toBe(expectedVerified);
+      expect(res.errorCode).toBe(expectedCode);
+      expect(res.keyStateObserved).toBe("expired");
+    }
+
+    // 2. Expired rotated key with graceUntil: before/at graceUntil pass; after graceUntil fails KEY_ROTATED
+    const signedExpGrace = signProof({ keyId: expiredWithGrace.keyId, privateKey: expiredWithGrace.privateKey });
+    for (const [recordedAt, expectedVerified, expectedCode] of [
+      ["2026-06-10T00:00:00.000Z", true, undefined],
+      ["2026-06-15T00:00:00.000Z", true, undefined],
+      ["2026-06-15T00:00:00.001Z", false, "KEY_ROTATED"],
+    ] as const) {
+      const res = await verifyEvidenceProof(signedExpGrace.input, {
+        keyResolver: resolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt },
+      });
+      assertResultInvariants(res);
+      expect(res.verified).toBe(expectedVerified);
+      expect(res.errorCode).toBe(expectedCode);
+    }
+
+    // 3. Expired before graceUntil: anchor between notAfter (Jun 10) and graceUntil (Jun 15) must fail KEY_EXPIRED
+    const expBeforeGraceRes = await verifyEvidenceProof(
+      signProof({ keyId: expiredBeforeGrace.keyId, privateKey: expiredBeforeGrace.privateKey }).input,
+      {
+        keyResolver: resolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2026-06-12T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(expBeforeGraceRes);
+    expect(expBeforeGraceRes.errorCode).toBe("KEY_EXPIRED");
+
+    // 4. Compromised + rotated + expired key always rejects retroactively (KEY_REVOKED), even before rotatedAt and even with policy flag enabled
+    const signedComp = signProof({ keyId: compromisedExpiredRotated.keyId, privateKey: compromisedExpiredRotated.privateKey });
+    const compRes = await verifyEvidenceProof(signedComp.input, {
+      keyResolver: resolver,
+      context: "historical_audit",
+      clock: () => now,
+      trustedAnchor: { source: "db_verified_at", recordedAt: "2026-05-01T00:00:00.000Z" },
+      allowHistoricalPreRevocationForNonCompromise: true,
+    });
+    assertResultInvariants(compRes);
+    expect(compRes.verified).toBe(false);
+    expect(compRes.errorCode).toBe("KEY_REVOKED");
+    expect(compRes.assessments.signatureMath).toBe("verified");
+
+    // 5. Cessation + rotated + expired key: enforces both rotatedAt and revokedAt cutoffs when non-compromise policy is enabled
+    const signedCess = signProof({ keyId: cessationExpiredRotated.keyId, privateKey: cessationExpiredRotated.privateKey });
+    for (const [recordedAt, expectedVerified, expectedCode] of [
+      ["2026-05-15T00:00:00.000Z", true, undefined],
+      ["2026-06-15T00:00:00.000Z", false, "KEY_ROTATED"],
+      ["2026-07-01T00:00:00.000Z", false, "KEY_REVOKED"],
+      ["2026-08-15T00:00:00.000Z", false, "KEY_EXPIRED"],
+    ] as const) {
+      const res = await verifyEvidenceProof(signedCess.input, {
+        keyResolver: resolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt },
+        allowHistoricalPreRevocationForNonCompromise: true,
+      });
+      assertResultInvariants(res);
+      expect(res.verified).toBe(expectedVerified);
+      expect(res.errorCode).toBe(expectedCode);
+    }
+
+    // 6. Contradictory graceUntil without rotatedAt -> INTERNAL_CRYPTO_ERROR
+    const invalidGraceRes = await verifyEvidenceProof(
+      signProof({ keyId: invalidGraceWithoutRotatedAt.keyId, privateKey: expiredRotated.privateKey }).input,
+      {
+        keyResolver: resolver,
+        context: "historical_audit",
+        clock: () => now,
+        trustedAnchor: { source: "db_verified_at", recordedAt: "2026-05-01T00:00:00.000Z" },
+      },
+    );
+    assertResultInvariants(invalidGraceRes);
+    expect(invalidGraceRes.status).toBe("verification_error");
+    expect(invalidGraceRes.errorCode).toBe("INTERNAL_CRYPTO_ERROR");
+  });
+
+  it("enforces consistent MAX_PROOF_EVENTS and canonical byte-budget boundaries", async () => {
+    const keyPair = makeEd25519KeyPair("key-bundle-bounds");
+    const resolver = createTestKeyResolver([keyPair.record]);
+    const now = new Date("2026-12-28T12:00:00.000Z");
+
+    const makeCompactEvent = (index: number, description = "Compact event"): EvidenceEvent => ({
+      id: `550e8400-e29b-41d4-a716-44665544${String(index).padStart(4, "0")}`,
+      persona: "genuine",
+      eventType: "task_completed",
+      title: "T",
+      description,
+      timestamp: "2026-12-28T10:00:00.000Z",
+      durationMinutes: 1,
+      source: "synthetic",
+      evidenceReference: "R",
+    });
+
+    // Accepted count boundary: 1,000 compact events succeed
+    const maxCountEvents = Array.from({ length: MAX_PROOF_EVENTS }, (_, idx) => makeCompactEvent(idx));
+    const maxCountSigned = signProof({
+      keyId: keyPair.keyId,
+      privateKey: keyPair.privateKey,
+      events: maxCountEvents,
+      includeExpectedDigest: true,
+    });
+    const maxCountRes = await verifyEvidenceProof(maxCountSigned.input, { keyResolver: resolver, clock: () => now });
+    assertResultInvariants(maxCountRes);
+    expect(maxCountRes.verified).toBe(true);
+
+    // Rejected count boundary: 1,001 events fail schema validation cleanly
+    const overCountEvents = [...maxCountEvents, makeCompactEvent(MAX_PROOF_EVENTS)];
+    const overCountRes = await verifyEvidenceProof(
+      {
+        ...maxCountSigned.input,
+        evidenceIds: overCountEvents.map((e) => e.id),
+        events: overCountEvents,
+      },
+      { keyResolver: resolver, clock: () => now },
+    );
+    assertResultInvariants(overCountRes);
+    expect(overCountRes.status).toBe("verification_error");
+    expect(overCountRes.errorCode).toBe("INVALID_INPUT");
+
+    // Accepted byte boundary: exact MAX_PROOF_PAYLOAD_UTF8_BYTES (1,048,576 B) payload + 1,000-UUID envelope (> 1 MiB) succeeds via overhead headroom
+    const baseBytes = canonicalizeToUtf8Bytes({ evidenceSchemaVersion: 1, events: maxCountEvents }).length;
+    const neededPadding = MAX_PROOF_PAYLOAD_UTF8_BYTES - baseBytes;
+    const paddedEvents = [...maxCountEvents];
+    const paddingPerItem = Math.floor(neededPadding / 300);
+    let remainder = neededPadding - paddingPerItem * 300;
+    for (let i = 0; i < 300; i += 1) {
+      const extra = remainder > 0 ? 1 : 0;
+      if (remainder > 0) remainder -= 1;
+      paddedEvents[i] = makeCompactEvent(i, maxCountEvents[i].description + "x".repeat(paddingPerItem + extra));
+    }
+    expect(canonicalizeToUtf8Bytes({ evidenceSchemaVersion: 1, events: paddedEvents }).length).toBe(
+      MAX_PROOF_PAYLOAD_UTF8_BYTES,
+    );
+
+    const exactLimitSigned = signProof({
+      keyId: keyPair.keyId,
+      privateKey: keyPair.privateKey,
+      events: paddedEvents,
+      includeExpectedDigest: true,
+    });
+    expect(exactLimitSigned.signedMessageBytes.length).toBeGreaterThan(MAX_PROOF_PAYLOAD_UTF8_BYTES);
+    const exactLimitRes = await verifyEvidenceProof(exactLimitSigned.input, { keyResolver: resolver, clock: () => now });
+    assertResultInvariants(exactLimitRes);
+    expect(exactLimitRes.verified).toBe(true);
+
+    // Rejected byte boundary: MAX_PROOF_PAYLOAD_UTF8_BYTES + 1 byte (1,048,577 B) fails cleanly
+    const overLimitEvents = [...paddedEvents];
+    overLimitEvents[300] = makeCompactEvent(300, `${overLimitEvents[300].description}x`);
+    expect(() =>
+      buildSignedEvidenceMessageV1({
+        keyId: keyPair.keyId,
+        evidenceIds: overLimitEvents.map((e) => e.id),
+        events: overLimitEvents,
+      }),
+    ).toThrow(CanonicalizationByteLimitError);
+
+    const overByteRes = await verifyEvidenceProof(
+      {
+        ...exactLimitSigned.input,
+        events: overLimitEvents,
+      },
+      { keyResolver: resolver, clock: () => now },
+    );
+    assertResultInvariants(overByteRes);
+    expect(overByteRes.status).toBe("verification_error");
+    expect(overByteRes.errorCode).toBe("INVALID_INPUT");
+    expect(overByteRes.errorMessage).toContain("maximum canonical byte limit");
   });
 });
 

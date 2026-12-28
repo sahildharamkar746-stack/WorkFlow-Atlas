@@ -9,6 +9,13 @@ export class CanonicalizationError extends Error {
   }
 }
 
+export class CanonicalizationByteLimitError extends CanonicalizationError {
+  constructor(maxBytes: number) {
+    super(`Canonicalized JSON exceeds maximum allowed byte length (${maxBytes} bytes)`);
+    this.name = "CanonicalizationByteLimitError";
+  }
+}
+
 export interface CanonicalizeOptions {
   maxDepth?: number;
   maxBytes?: number;
@@ -22,7 +29,7 @@ interface ByteBudget {
 function addBytes(budget: ByteBudget, fragment: string): void {
   budget.usedBytes += Buffer.byteLength(fragment, "utf8");
   if (budget.usedBytes > budget.maxBytes) {
-    throw new CanonicalizationError("Canonicalized JSON exceeds maximum allowed byte length");
+    throw new CanonicalizationByteLimitError(budget.maxBytes);
   }
 }
 

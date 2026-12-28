@@ -4,6 +4,12 @@ export const CRYPTO_SCHEMA_VERSION = 1 as const;
 export const EVIDENCE_PAYLOAD_SCHEMA_VERSION = 1 as const;
 export const CRYPTO_VERIFIER_VERSION = "crypto-verifier-v1" as const;
 
+export const MAX_PROOF_EVENTS = 1000 as const;
+export const MAX_PROOF_PAYLOAD_UTF8_BYTES = 1024 * 1024;
+export const MAX_PROOF_ENVELOPE_OVERHEAD_UTF8_BYTES = 64 * 1024;
+export const MAX_PROOF_ENVELOPE_UTF8_BYTES =
+  MAX_PROOF_PAYLOAD_UTF8_BYTES + MAX_PROOF_ENVELOPE_OVERHEAD_UTF8_BYTES;
+
 export const PROOF_MESSAGE_DOMAIN_SEPARATOR = "WorkFlow-Atlas:EvidenceProof:v1\n" as const;
 export const PROOF_ARTIFACT_DOMAIN_SEPARATOR = "WorkFlow-Atlas:ProofArtifact:v1\n" as const;
 

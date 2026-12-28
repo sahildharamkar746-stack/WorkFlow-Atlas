@@ -1,6 +1,10 @@
 import { createPublicKey, verify as cryptoVerify, type KeyObject } from "node:crypto";
 import { z } from "zod";
-import { CanonicalizationError, canonicalizeToUtf8Bytes } from "@/lib/crypto/canonicalize";
+import {
+  CanonicalizationByteLimitError,
+  CanonicalizationError,
+  canonicalizeToUtf8Bytes,
+} from "@/lib/crypto/canonicalize";
 import {
   computeEvidenceDigest,
   computeProofArtifactDigest,
@@ -13,6 +17,9 @@ import {
   CRYPTO_SCHEMA_VERSION,
   CRYPTO_VERIFIER_VERSION,
   EVIDENCE_PAYLOAD_SCHEMA_VERSION,
+  MAX_PROOF_ENVELOPE_UTF8_BYTES,
+  MAX_PROOF_EVENTS,
+  MAX_PROOF_PAYLOAD_UTF8_BYTES,
   PROOF_MESSAGE_DOMAIN_SEPARATOR,
   type CryptoAssessments,
   type CryptoErrorCode,
@@ -70,9 +77,9 @@ const baseVerificationEnvelopeSchema = z.object({
   digestAlgorithm: z.string().min(1).max(64),
   keyId: z.string().regex(KEY_ID_PATTERN),
   evidenceSchemaVersion: z.number().int(),
-  evidenceIds: z.array(uuidSchema).min(1).max(1000),
-  events: z.array(evidenceEventSchema).min(1).max(1000),
-  expectedEvidenceIds: z.array(uuidSchema).min(1).max(1000).optional(),
+  evidenceIds: z.array(uuidSchema).min(1).max(MAX_PROOF_EVENTS),
+  events: z.array(evidenceEventSchema).min(1).max(MAX_PROOF_EVENTS),
+  expectedEvidenceIds: z.array(uuidSchema).min(1).max(MAX_PROOF_EVENTS).optional(),
   expectedEvidenceDigest: z.string().optional(),
   signature: z.string().min(1).max(256),
   claimedSignedAt: isoDatetimeWithOffsetSchema.optional(),
@@ -186,10 +193,13 @@ export function buildSignedEvidenceMessageV1(params: {
   signedMessageDigest: string;
 } {
   const normalizedEvents = params.events.map(normalizeEvidenceEventV1);
-  const evidencePayloadBytes = canonicalizeToUtf8Bytes({
-    evidenceSchemaVersion: EVIDENCE_PAYLOAD_SCHEMA_VERSION,
-    events: normalizedEvents,
-  });
+  const evidencePayloadBytes = canonicalizeToUtf8Bytes(
+    {
+      evidenceSchemaVersion: EVIDENCE_PAYLOAD_SCHEMA_VERSION,
+      events: normalizedEvents,
+    },
+    { maxBytes: MAX_PROOF_PAYLOAD_UTF8_BYTES },
+  );
   const evidenceDigest = computeEvidenceDigest(evidencePayloadBytes);
 
   const envelope: SigningEnvelopeV1 = {
@@ -205,7 +215,7 @@ export function buildSignedEvidenceMessageV1(params: {
   };
 
   const prefix = Buffer.from(PROOF_MESSAGE_DOMAIN_SEPARATOR, "utf8");
-  const envelopeBytes = canonicalizeToUtf8Bytes(envelope);
+  const envelopeBytes = canonicalizeToUtf8Bytes(envelope, { maxBytes: MAX_PROOF_ENVELOPE_UTF8_BYTES });
   const signedMessageBytes = Buffer.concat([prefix, envelopeBytes]);
   const signedMessageDigest = computeSignedMessageDigest(signedMessageBytes);
 
@@ -292,8 +302,9 @@ function evaluateKeyLifecycle(params: {
     keyRecord.status !== "revoked" &&
     (keyRecord.revokedAt !== undefined || keyRecord.revocationReason !== undefined);
   const hasInvalidRotatedMetadata =
-    keyRecord.status === "rotated" &&
-    (rotatedAtMs === undefined || rotatedAtMs > nowMs);
+    (keyRecord.status === "rotated" && rotatedAtMs === undefined) ||
+    (graceUntilMs !== undefined && rotatedAtMs === undefined) ||
+    (rotatedAtMs !== undefined && rotatedAtMs > nowMs);
   const hasFutureRevokedAt =
     keyRecord.status === "revoked" &&
     revokedAtMs !== undefined &&
@@ -420,6 +431,17 @@ function evaluateKeyLifecycle(params: {
         errorMessage: "Anchor is at or after key revocation time",
       };
     }
+    if (rotatedAtMs !== undefined) {
+      const cutoffMs = graceUntilMs ?? rotatedAtMs;
+      if (anchorMs > cutoffMs) {
+        return {
+          trusted: false,
+          keyStateObserved: "revoked",
+          errorCode: "KEY_ROTATED",
+          errorMessage: "Anchor exceeds key rotation cutoff",
+        };
+      }
+    }
     return { trusted: true, keyStateObserved: "revoked" };
   }
 
@@ -489,12 +511,12 @@ function evaluateKeyLifecycle(params: {
       errorMessage: "Anchor exceeds key expiration window",
     };
   }
-  if (keyRecord.status === "rotated") {
+  if (keyRecord.status === "rotated" || rotatedAtMs !== undefined) {
     const cutoffMs = graceUntilMs ?? rotatedAtMs;
     if (cutoffMs === undefined || anchorMs > cutoffMs) {
       return {
         trusted: false,
-        keyStateObserved: "rotated",
+        keyStateObserved: observedState,
         errorCode: "KEY_ROTATED",
         errorMessage: "Anchor exceeds key rotation cutoff",
       };
@@ -740,11 +762,16 @@ export async function verifyEvidenceProof(
     signedMessageDigest = built.signedMessageDigest;
     proofArtifactDigest = computeProofArtifactDigest(signedMessageBytes, signatureBytes);
   } catch (err) {
+    const isByteLimitErr = err instanceof CanonicalizationByteLimitError;
     const isCanonErr = err instanceof CanonicalizationError;
     return buildResult({
       status: "verification_error",
       errorCode: isCanonErr ? "INVALID_INPUT" : "INTERNAL_CRYPTO_ERROR",
-      errorMessage: isCanonErr ? "Evidence payload contains non-canonicalizable JSON values" : "Failed to construct canonical message",
+      errorMessage: isByteLimitErr
+        ? "Evidence bundle exceeds maximum canonical byte limit"
+        : isCanonErr
+          ? "Evidence payload contains non-canonicalizable JSON values"
+          : "Failed to construct canonical message",
       verificationContext: context,
       evaluatedAt,
       trustedAnchorRecordedAt,
