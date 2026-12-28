@@ -18,7 +18,7 @@ export async function POST(request: Request): Promise<Response> {
   }
   const handler = createEvidenceValidationPostHandler(
     new SupabaseValidationAuthenticator(url, anonKey),
-    new SupabaseValidationRepository(url, serviceRoleKey),
+    new SupabaseValidationRepository(url, anonKey, serviceRoleKey),
   );
   return handler(request);
 }

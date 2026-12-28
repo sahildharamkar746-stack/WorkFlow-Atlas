@@ -1,36 +1,28 @@
 # Evidence validation API
 
-## Contract
+## Endpoint
 
-`POST /api/v1/evidence/validate` accepts an authenticated JSON request:
+`POST /api/v1/evidence/validate` requires a Supabase access token and a UUID `Idempotency-Key` header. Supabase Auth validates token signature/expiration; candidate authorization uses the server-managed `app_metadata.role` (must be `candidate`) and requires the body `candidateId` to equal the authenticated user UUID. `user_metadata.role` and other client supplied role claims are ignored.
 
-```json
-{
-  "schemaVersion": 1,
-  "event": {
-    "id": "evt-1",
-    "persona": "genuine",
-    "eventType": "task_completed",
-    "title": "Completed review",
-    "description": "Reviewed a workflow issue.",
-    "timestamp": "2026-12-28T12:00:00.000Z",
-    "durationMinutes": 25,
-    "source": "rings",
-    "evidenceReference": "ref-1"
-  },
-  "file": {
-    "fileName": "proof.pdf",
-    "contentType": "application/pdf",
-    "sizeBytes": 1024
-  }
-}
+`GET /api/v1/evidence/validation?id=<validation-uuid>` retrieves one persisted result. It uses the caller JWT with PostgREST and RLS, and adds both `id` and authenticated `actor_id` filters. A result owned by another user is returned as 404.
+
+JSON requests are limited to 64 KiB and may not include file metadata without file bytes. Use `multipart/form-data` to submit a file. Multipart has one `submission` field containing JSON and at most one `file` field. The full multipart request is bounded to 11 MiB; the actual file is bounded to 10 MiB. Processing happens in bounded memory; files are never written to a temporary path and are not persisted by this endpoint.
+
+Example multipart request:
+
+```sh
+curl -X POST "$APP_URL/api/v1/evidence/validate" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "Idempotency-Key: 22222222-2222-4222-8222-222222222222" \
+  -F 'submission={"schemaVersion":1,"candidateId":"<authenticated-user-uuid>","event":{"id":"evt-1","persona":"genuine","eventType":"task_completed","title":"Completed review","description":"Reviewed a workflow issue.","timestamp":"2026-12-28T12:00:00.000Z","durationMinutes":25,"source":"rings","evidenceReference":"ref-1"}};type=application/json' \
+  -F 'file=@proof.pdf;type=application/pdf'
 ```
 
-`candidateId` must equal the UUID returned by Supabase Auth for the bearer token. `file` is optional. Allowed metadata content types are PDF, JPEG, PNG, and plain text. The maximum declared size is 10 MiB. The endpoint validates metadata only; upload byte inspection and malware scanning belong to the evidence storage/upload boundary.
+Supported types are PDF, JPEG, PNG, and plain text. Validation checks the actual byte length, MIME and extension consistency, and content signatures/basic structure: PDF header and EOF marker, JPEG SOI/EOI markers, PNG signature/IHDR/IEND structure, and valid UTF-8 text without control bytes. A declared metadata mismatch, malformed/truncated file, or disguised extension yields structured issues. This is not malware scanning; no scanning service is integrated.
 
-Success returns HTTP 201 with `EvidenceValidationResult`. A well-formed submission with validation issues is still persisted and returns HTTP 422 with the same result shape. `status` is `validated` when `valid` is true and `needs_review` otherwise. `issues` is a stable array of `{ field, code, message }` entries. Authentication failures return 401, cross-candidate requests return 403, malformed JSON or idempotency headers return 400, repeated idempotency keys return 409, oversized bodies return 413, and unavailable auth or persistence returns 503.
+## Responses
 
-Example validation failure response (HTTP 422):
+Valid submission returns HTTP 201. Invalid evidence is still recorded and returns HTTP 422 with `valid: false`, `status: "needs_review"`, and structured `issues`. Success and validation failure use `EvidenceValidationResult`:
 
 ```json
 {
@@ -39,68 +31,60 @@ Example validation failure response (HTTP 422):
   "eventId": "evt-1",
   "evidenceReference": "ref-1",
   "schemaVersion": 1,
-  "validatorVersion": "evidence-metadata-v1",
+  "validatorVersion": "evidence-metadata-v2",
   "status": "needs_review",
   "valid": false,
   "issues": [
-    { "field": "file.contentType", "code": "unsupported_file_type", "message": "File type must be PDF, JPEG, PNG, or plain text." }
+    { "field": "file", "code": "invalid_file_signature", "message": "File bytes do not match the declared MIME type." }
   ],
   "createdAt": "<database timestamp>"
 }
 ```
 
-## Persistence proposal (pending Member 3 schema review)
+Error envelope:
 
-The migration is intentionally not installed in `supabase/migrations` until Member 3 confirms this isolated table does not conflict with their shared verification/credential schema. The proposed additive shape is:
-
-```sql
-create table public.evidence_validation_results (
-  id uuid primary key default gen_random_uuid(),
-  actor_id uuid not null references auth.users(id) on delete restrict,
-  event_id text,
-  evidence_reference text,
-  schema_version integer not null check (schema_version > 0),
-  validator_version text not null,
-  status text not null check (status in ('validated', 'needs_review')),
-  failure_reasons jsonb not null default '[]'::jsonb
-    check (jsonb_typeof(failure_reasons) = 'array'),
-  idempotency_key uuid not null,
-  created_at timestamptz not null default now(),
-  unique (actor_id, idempotency_key)
-);
-
-create index evidence_validation_actor_created_idx
-  on public.evidence_validation_results (actor_id, created_at desc);
-create index evidence_validation_reference_idx
-  on public.evidence_validation_results (evidence_reference)
-  where evidence_reference is not null;
-
-alter table public.evidence_validation_results enable row level security;
-revoke all on public.evidence_validation_results from anon, authenticated;
-grant select on public.evidence_validation_results to authenticated;
-grant all on public.evidence_validation_results to service_role;
-
-create policy evidence_validation_select_own
-  on public.evidence_validation_results for select to authenticated
-  using (actor_id = (select auth.uid()));
+```json
+{ "error": { "code": "forbidden_candidate", "message": "You may submit evidence only for your authenticated candidate account." } }
 ```
 
-The API persists only the event ID, evidence reference, schema and validator versions, outcome, structured failure reasons, idempotency key, actor, and timestamp. It does not persist the submission body or file metadata. Unique `(actor_id, idempotency_key)` makes retries auditable and prevents duplicate inserts. The actor foreign key points to Supabase Auth because no candidate table exists in this checkout; the API requires `candidateId` to equal the authenticated user UUID. History is append-only for candidates.
+Status codes: 400 malformed JSON/multipart/idempotency key; 401 missing, invalid, or expired bearer token; 403 non-candidate role or cross-candidate submission; 409 repeated idempotency key; 413 over-limit body; 415 unsupported content type; 503 unavailable Supabase auth or persistence.
 
-## Integration notes
+## Persistence draft
 
-- The mounted route validates the bearer token against Supabase Auth and requires `candidateId` to equal the authenticated user UUID. The route uses a server-only service-role key for inserts so authenticated candidates cannot forge validation status by writing directly to PostgREST. RLS gives authenticated users read access to their own records only.
-- Member 3 can consume `valid`, `status`, `schemaVersion`, and structured `issues`; this validation result does not make issuer trust or credential verification decisions.
-- Member 1's cryptographic integration is intentionally not called here. The adapter contract will be added after Member 1 confirms the exact interface.
-- The current shared `EvidenceEvent` type is treated as schema version 1. New fields or breaking changes require a versioned compatibility decision.
-- File metadata validation does not establish file content authenticity. Validate actual bytes during the upload path before issuing a storage reference.
+[`evidence_validation_results.migration.sql`](evidence_validation_results.migration.sql) is a draft outside `supabase/migrations`; it has not been applied. It defines an append-only validation history table with an authenticated actor FK, evidence reference, event ID, status, reasons, validator/schema versions, idempotency key, timestamp, indexes, and a unique `(actor_id, idempotency_key)` constraint. That database unique constraint is the atomic duplicate guard under concurrent requests. Authenticated candidates get RLS-protected read access to their own results only; writes are server-side using the service-role credential, which is never exposed to the browser. Approval from Member 3 is still required before moving it into the active migration directory.
 
-## Local tests
+The result table stores metadata and issues only, not file bytes, filenames, or raw submission JSON. The existing workspace has no candidate profile table, so `auth.users(id)` is the actor/candidate key for this validation subsystem.
 
-Run the tests with Node.js 26 or a compatible Node release that supports built-in TypeScript stripping:
+## Integration contracts
+
+### Member 1: cryptographic boundary
+
+The backend's validated canonical data shape remains the shared `EvidenceEvent` with `schemaVersion: 1`; file bytes are a separate upload part. The validation API does not normalize bytes for hashing and does not claim a hash, signature, or signature verification result. Member 1 must confirm canonical serialization, crypto input/output types, and how `ProofRecord` hash/signature/public-key fields are returned before an adapter is implemented. This subsystem can pass the evidence identifier/reference and validated event plus the `EvidenceValidationResult` to that adapter once its exact contract is supplied.
+
+### Member 3: validation result
+
+Consume `EvidenceValidationResult`: `id` is the persisted validation identifier, `eventId` and `evidenceReference` identify the submitted evidence, `status` is `validated` or `needs_review`, `valid` is the boolean convenience field, `issues` is the list of `{ field, code, message }`, and `validatorVersion`/`schemaVersion` identify rule versions. This is metadata/file validation only; it makes no issuer trust or credential lifecycle decision.
+
+### Member 4: dashboard API
+
+Submit the JSON `submission` field and optional file part with bearer auth and an idempotency UUID. Display `validated` and `needs_review`; render each structured issue. Treat 401/403/409/413/415/503 as API errors using the documented `{ error: { code, message } }` envelope. Do not infer cryptographic verification from `valid`.
+
+## Security notes
+
+- Supabase Auth's user endpoint validates the supplied access token; the endpoint does not trust token presence.
+- Only server-assigned `app_metadata` role is authoritative. Candidate ID is checked against the authenticated principal.
+- Service-role access is limited to the server repository. It is loaded from server environment variables, is ignored by client code, and is never logged.
+- The service writes the actor ID from authenticated context, not request JSON.
+- Body bytes are streamed into bounded memory. There are no temporary files to leave behind.
+- Failure responses do not include uploaded contents or credentials. No request bodies or evidence contents are logged.
+- File checks detect type/structure mismatches but do not scan for malware.
+
+## Tests
+
+Run all local tests with Node.js 26:
 
 ```sh
-node --experimental-strip-types --test tests/evidence-validation.test.ts
+node --experimental-strip-types --test tests/*.test.ts
 ```
 
-Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` in the server environment. Keep the service-role key server-side and out of client bundles. The route is mounted at `app/api/v1/evidence/validate/route.ts`; database persistence requires the proposed migration to be approved and applied.
+Route tests replace remote Supabase Auth/PostgREST responses and test the actual mounted `POST` and `GET` functions. They do not substitute for a live Supabase database or live RLS test. Required server environment variables are listed in `.env.example`.

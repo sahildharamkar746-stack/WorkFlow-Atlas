@@ -16,6 +16,12 @@ export interface EvidenceSubmission {
   file?: EvidenceFileMetadata;
 }
 
+export interface UploadedEvidenceFile {
+  fileName: string;
+  contentType: string;
+  bytes: Uint8Array;
+}
+
 export type ValidationIssueCode =
   | "unsupported_schema_version"
   | "required_field"
@@ -23,7 +29,13 @@ export type ValidationIssueCode =
   | "unsupported_event_type"
   | "unsupported_source"
   | "unsupported_file_type"
-  | "file_too_large";
+  | "file_too_large"
+  | "file_bytes_required"
+  | "file_mime_mismatch"
+  | "file_extension_mismatch"
+  | "invalid_file_signature"
+  | "malformed_file"
+  | "invalid_file_name";
 
 export interface ValidationIssue {
   field: string;
