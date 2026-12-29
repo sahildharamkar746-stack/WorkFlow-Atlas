@@ -4,6 +4,8 @@
 
 This document is an additive SQL schema proposal prepared by Member 1 for Member 3 (Database/Supabase/RLS owner) and independent security review. No migration has been added to `supabase/migrations/` or applied to the live Supabase project (`avpyrhawufdxgzbnqfhd`), in accordance with change-control rules.
 
+A complete, self-contained proposed SQL migration—including the atomic PostgreSQL RPC `public.create_evidence_proof_atomic(...)`, partial active-digest uniqueness index `evidence_proofs_active_digest_uidx`, `REVOKE ALL` / RLS grants, and rollback SQL—is staged separately in [docs/proposals/migrations/20261229000000_atomic_proof_persistence.sql](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/proposals/migrations/20261229000000_atomic_proof_persistence.sql).
+
 ## Critical Live Database Security Finding
 
 Read-only inspection of the Supabase project `WorkFlow-Atlas` (`public` schema) shows:
