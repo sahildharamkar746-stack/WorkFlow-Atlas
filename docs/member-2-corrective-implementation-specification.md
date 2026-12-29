@@ -2,15 +2,16 @@
 
 **Status:** **SPECIFICATION ONLY — MEMBER 2 IMPLEMENTATION REMAINS PAUSED**  
 **Target Branch Baseline Audited:** `origin/feature/evidence-validation` @ `11fd7b9453c693a78dc7538b0a5aef3b1e3b7c24`  
-**Integration Baseline:** `feature/crypto-integration` @ `fa5ba9fb33410f120e32ec533748014e0927a881` (preserving frozen Layer 1 core `85c19c4bfd3eae0b2a8e3e49763dde4e18485637`)  
+**Integration Baseline:** `feature/crypto-integration` @ `04dc5a61b8cbc99e9eb04d20c840d5a529dc43bd` (preserving frozen Layer 1 core `85c19c4bfd3eae0b2a8e3e49763dde4e18485637`)  
 **Authoritative Inputs:**
 - [`docs/member-2-independent-audit.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-independent-audit.md)
 - [`docs/member-2-audit-reconciliation.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-audit-reconciliation.md) (`R-01`–`R-21`)
-- [`docs/provisional-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/provisional-architecture-decisions.md) (`AD-01`–`AD-07`)
+- [`docs/member-1-final-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-final-architecture-decisions.md) (`AD-01`–`AD-07` — Architecture Freeze)
+- [`docs/avrl/staging-migration-design.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/avrl/staging-migration-design.md) (Migration 2 DDL & RPC)
 - [`docs/member-1-infrastructure-decision-register.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-infrastructure-decision-register.md) (`M1-REG-01`–`M1-REG-22`, Part D verification checklist)
 
 > **Strict Restrictions:**
-> - **Do not implement any code or SQL changes under this specification** until Project Lead locks the remaining open technical details in `docs/provisional-architecture-decisions.md`, Member 3 completes read-only live verification and approved database migrations, and Project Lead explicitly lifts Member 2's implementation pause.
+> - **Do not implement any code or SQL changes under this specification** until staging Migration 2 succeeds and Project Lead explicitly lifts Member 2's implementation pause.
 > - **Do not modify frozen Layer 1 crypto files** (`types/crypto.ts`, `lib/crypto/canonicalize.ts`, `lib/crypto/hash.ts`, `lib/crypto/key-resolver.ts`, `lib/crypto/verify.ts`, `tests/crypto-verify.test.ts`).
 > - **Do not modify `types/evidence.ts:ValidationResult`** (reserved for Sentinel scoring) or alter `public.evidence_events` constraints.
 
@@ -37,9 +38,9 @@
 
 ### Member 2 Branch (`11fd7b9`) Files Requiring Modification or Migration
 - **Move / rename module:** `11fd7b9:lib/validation/evidence.ts` -> `lib/validation/evidence-metadata.ts` (eliminates path collision with [`lib/validation/evidence.ts`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/lib/validation/evidence.ts))
-- **Update HTTP & Supabase adapters:**
-  - `11fd7b9:lib/validation/http.ts` -> `lib/validation/http.ts` (or `lib/validation/metadata-http.ts`)
-  - `11fd7b9:lib/validation/supabase.ts` -> `lib/validation/supabase.ts` (or `lib/validation/metadata-supabase.ts`, sharing `SupabaseBearerAuthenticator` from [`lib/auth/authenticator.ts`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/lib/auth/authenticator.ts))
+- **Update HTTP & Supabase adapters (exact locked filenames per `AD-07`):**
+  - `11fd7b9:lib/validation/http.ts` -> `lib/validation/metadata-http.ts`
+  - `11fd7b9:lib/validation/supabase.ts` -> `lib/validation/metadata-supabase.ts` (sharing `SupabaseBearerAuthenticator` from [`lib/auth/authenticator.ts`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/lib/auth/authenticator.ts) and calling `create_evidence_validation_atomic` RPC)
 - **Update TypeScript contracts & routes:**
   - `11fd7b9:types/validation.ts` -> `types/validation.ts` (rename `EvidenceValidationResult` -> `EvidenceMetadataValidationResult` or keep clearly scoped distinct from `types/evidence.ts:ValidationResult`)
   - `11fd7b9:app/api/v1/evidence/validate/route.ts` -> `app/api/v1/evidence/validate/route.ts`
@@ -70,23 +71,24 @@
    - Requires `Idempotency-Key` header matching UUID syntax (`400 INVALID_REQUEST` if missing/malformed).
    - Requires exact media type `application/json` (valid optional parameters such as `; charset=utf-8` permitted) or `multipart/form-data; boundary=...` (`415 UNSUPPORTED_MEDIA_TYPE` for `application/jsonfoo`, `text/plain`, or missing boundary); enforces `64 KiB` JSON / `11 MiB` multipart body limits (`413 PAYLOAD_TOO_LARGE`).
    - Validates `submission.candidateId === actor.userId` (`403 FORBIDDEN` on mismatch).
-   - Computes canonical `request_digest` (`AD-03`). Checks existing `(actor_id, idempotency_key)`:
-     - Match + same `request_digest`: replays persisted result without re-running mutation/insert (`AD-03`; exact replay HTTP status `200` vs `422` awaiting `AD-03` final lock).
+   - Computes canonical `request_digest` (`AD-03` locked inputs: `{ route: "POST /api/v1/evidence/validate", validatorVersion, schemaVersion, candidateId, submission, file: { fileName, contentType, sizeBytes, sha256 } | null }`). Calls `create_evidence_validation_atomic` RPC (`UNIQUE (actor_id, source_operation, idempotency_key)`):
+     - Match + same `request_digest`: replays persisted result without re-running mutation/insert -> returns HTTP **`200 OK`** with `{ data: EvidenceMetadataValidationResult, idempotentReplay: true }` (including replayed `needs_review` attempts).
      - Match + different `request_digest`: returns `409 CONFLICT`.
+     - If `submitted_event_id` references an existing event owned by another candidate or `NULL`, returns `404 NOT_FOUND` (`AD-05`).
    - On new submission:
      - Runs strict boundary validation (`Section 4`).
-     - If `issues.length === 0`: constructs normalized `NormalizedEvidencePayloadV1`, computes `payload_digest = sha256Hex(canonicalizeToUtf8Bytes(...))` using Layer 1 primitives, sets `status = 'validated'`, `valid = true`, `resolvedEvidenceId = null` (or linked ID per `AD-01` final lock), and persists -> returns `201` (matching `AD-07` envelope lock).
-     - If `issues.length > 0`: sets `status = 'needs_review'`, `valid = false`, `payload_digest = null` (if uncanonicalizable), and persists diagnostic issues -> returns `422` (matching `AD-07` envelope lock).
+     - If `issues.length === 0`: constructs normalized `NormalizedEvidencePayloadV1`, computes `payload_digest = sha256Hex(canonicalizeToUtf8Bytes({ evidenceSchemaVersion: 1, events: [normalized] }))` using Layer 1 primitives, sets `status = 'validated'`, `valid = true`, `resolvedEvidenceId = null` (or owned event ID on revalidation), persists via `create_evidence_validation_atomic`, and returns **`201 Created`** with `{ data: EvidenceMetadataValidationResult, idempotentReplay: false }`.
+     - If `issues.length > 0`: sets `status = 'needs_review'`, `valid = false`, `payload_digest = null` (when uncanonicalizable), persists diagnostic issues via `create_evidence_validation_atomic`, and returns **`422 Unprocessable Entity`** with `{ error: { code: "VALIDATION_FAILED", message, issues }, data: EvidenceMetadataValidationResult }`.
 2. **`GET /api/v1/evidence/validation?id=<uuid>`:**
    - Requires Bearer auth (`401`/`503`) and `app_metadata.role === "candidate"` (`403 FORBIDDEN`).
    - Validates `id` is UUID (`400 INVALID_REQUEST` otherwise).
    - Queries via user-scoped client (`SUPABASE_ANON_KEY` + user Bearer JWT) so RLS enforces `candidate_id = auth.uid() AND actor_id = auth.uid()`; if missing or owned by another candidate, returns `404 NOT_FOUND` (`AD-05`).
-   - Returns exact normalized persisted representation matching `POST` (`M2-COR-07`).
+   - Returns `{ data: EvidenceMetadataValidationResult }` (`200 OK`) matching `POST` (`M2-COR-07`).
 3. **Ingestion & Proof Integration (`AD-01`):**
-   - `POST /api/evidence` must validate (or verify matching `status = 'validated'` + `payload_digest` + `candidate_id` + immutable `event.id` UUID) before persisting `public.evidence_events` (`AD-01` lock resolves whether `POST /api/evidence` invokes the validator directly in one transaction or links a prior `POST /api/v1/evidence/validate` row).
-   - `POST /api/proofs` must confirm every requested `evidenceId` is owned by `candidateId`, exists in `public.evidence_events`, and has a matching `validated` validation binding to the persisted payload digest.
+   - `POST /api/evidence` commits `evidence_events` and an immutable `'ingest'` binding row in `evidence_validation_results` atomically via `ingest_validated_evidence_atomic` (`resolved_evidence_id = v_event_id`, `evidence_events.validation_id = v_val_id`).
+   - `POST /api/proofs` confirms inside `create_evidence_proof_atomic` that every requested `evidenceId` is owned by `candidateId`, exists in `public.evidence_events`, and carries a matching `'validated'` binding (`v.resolved_evidence_id = e.id AND v.payload_digest = e.payload_digest`).
 4. **Unified Uppercase Error Envelope (`AD-07`):**
-   - Replace all Member 2 lowercase error codes (`unauthorized`, `auth_unavailable`, `forbidden_role`, `forbidden_candidate`, `invalid_idempotency_key`, `invalid_validation_id`, `unsupported_content_type`, `request_too_large`, `invalid_json`, `invalid_multipart`, `invalid_body`, `duplicate_submission`, `persistence_failed`, `persistence_unavailable`, `server_misconfigured`, `method_not_allowed`) with canonical uppercase codes:
+   - Replace all Member 2 lowercase error codes (`unauthorized`, `auth_unavailable`, `forbidden_role`, `forbidden_candidate`, `invalid_idempotency_key`, `invalid_validation_id`, `unsupported_content_type`, `request_too_large`, `invalid_json`, `invalid_multipart`, `invalid_body`, `duplicate_submission`, `persistence_failed`, `persistence_unavailable`, `server_misconfigured`, `method_not_allowed`) with the shared `ApiErrorCode` union (`types/api-error.ts`):
      - `400 INVALID_REQUEST`
      - `401 UNAUTHORIZED`
      - `403 FORBIDDEN`
@@ -95,9 +97,10 @@
      - `409 CONFLICT`
      - `413 PAYLOAD_TOO_LARGE`
      - `415 UNSUPPORTED_MEDIA_TYPE`
-     - `503 AUTH_UNAVAILABLE` | `SERVICE_UNAVAILABLE`
+     - `422 VALIDATION_FAILED`
+     - `503 AUTH_UNAVAILABLE` | `SIGNING_UNAVAILABLE` | `SERVICE_UNAVAILABLE`
      - `500 INTERNAL_ERROR`
-   - Envelope shape: `{ error: { code, message, issues?: { field, message }[] } }`.
+   - Envelope shape: `{ error: { code, message, issues?: { field: string; message: string; code?: string }[] } }`.
 
 ---
 
@@ -123,13 +126,13 @@ Every check below must be satisfied before `status` can evaluate to `"validated"
 
 ## 5. Idempotency and Concurrency Behavior (`AD-03`)
 
-1. **Header & Key Scope:** Every `POST /api/v1/evidence/validate` requires a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` otherwise), scoped uniquely in the database via `UNIQUE (actor_id, idempotency_key)` (equivalent to `(candidate_id, idempotency_key)` under `candidate_id = actor_id`).
-2. **Canonical `request_digest` Computation:** Compute `SHA-256` over RFC 8785 canonical JSON (`canonicalizeToUtf8Bytes`) of the normalized request payload (exact inclusion of `file.bytes` digest / `validatorVersion` locked under `AD-03`).
+1. **Header & Key Scope:** Every `POST /api/v1/evidence/validate` requires a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` otherwise), scoped uniquely in the database via `UNIQUE (actor_id, source_operation, idempotency_key)` (with `source_operation = 'validate'`, isolated from `'ingest'` receipts).
+2. **Canonical `request_digest` Computation:** Compute `SHA-256` over RFC 8785 canonical JSON (`canonicalizeToUtf8Bytes`) of `{ route: "POST /api/v1/evidence/validate", validatorVersion: VALIDATOR_VERSION, schemaVersion: body.schemaVersion ?? null, candidateId: actor.userId, submission: parsedSubmission, file: uploadedFile ? { fileName, contentType, sizeBytes, sha256: sha256Hex(uploadedFile.bytes) } : null }` (`AD-03`).
 3. **Atomic Duplicate Resolution:**
-   - **Pre-insert / conflict path:** Execute via atomic PostgreSQL RPC (`pg_advisory_xact_lock(hashtextextended(actor_id::text, 0))`) or catch SQLSTATE `23505` on `(actor_id, idempotency_key)` and immediately query the existing committed row for `(actor_id, idempotency_key)`.
-   - **Constant-time verification:** Compare `existing.request_digest` and `incoming.request_digest` using `constantTimeEqualSha256Hex` (`lib/crypto/hash.ts`).
-   - **Match:** Return the stored `EvidenceMetadataValidationResult` (`idempotentReplay: true`) without inserting or mutating state (exact replay HTTP code `200` vs `422` locked under `AD-03`).
-   - **Mismatch:** Throw conflict error -> HTTP `409 CONFLICT` (never mask `23505` or `409` as `503`).
+   - **RPC locking:** `saveForUser` invokes `public.create_evidence_validation_atomic(...)`, which acquires `pg_advisory_xact_lock(hashtextextended(p_actor_id::text, 0))`, checks `(actor_id, 'validate', idempotency_key)`, compares `request_digest` (`IS DISTINCT FROM` -> `23505`), and inserts atomically on first request.
+   - **Constant-time verification:** Service compares `existing.request_digest` and `incoming.request_digest` using `constantTimeEqualSha256Hex` (`lib/crypto/hash.ts`).
+   - **Match:** Returns `{ data: EvidenceMetadataValidationResult, idempotentReplay: true }` with HTTP **`200 OK`** without inserting or mutating state (applies identically to both `'validated'` and `'needs_review'` replays).
+   - **Mismatch:** Throws conflict error -> HTTP `409 CONFLICT` (never mask `23505` or `409` as `503`).
    - **No silent overwrites:** Two concurrent `POST` requests sharing `(actor_id, idempotency_key)` must result in **at most 1** persisted row (`1` original insert + `1` replay or `409`).
 
 ---
@@ -158,27 +161,28 @@ Member 2's `SupabaseValidationRepository` must align 1:1 with the Member 3-appro
    - `id` (`uuid`, DB-generated)
    - `candidate_id` (`uuid`, `NOT NULL`, FK `auth.users(id) ON DELETE RESTRICT`)
    - `actor_id` (`uuid`, `NOT NULL`, FK `auth.users(id) ON DELETE RESTRICT`, `CHECK (candidate_id = actor_id)`)
-   - `submitted_event_id` (`text`, trimmed non-empty if supplied, `NULL` if blank/omitted; max length locked in `AD-02`)
+   - `source_operation` (`text`, `'validate' | 'ingest'`)
+   - `submitted_event_id` (`text`, trimmed `1..256` if supplied, `NULL` if blank/omitted)
    - `resolved_evidence_id` (`uuid`, nullable FK `public.evidence_events(id) ON DELETE RESTRICT`)
    - `evidence_reference` (`text`, trimmed `1..2048` if supplied, `NULL` if blank/omitted)
    - `schema_version` (`integer`, `CHECK (schema_version = 1)`)
    - `validator_version` (`text`)
    - `status` (`text`, `'validated' | 'needs_review'`)
    - `issues` (`jsonb`, `CHECK (jsonb_typeof(issues) = 'array')`, parity with `status`)
-   - `payload_digest` (`text`, 64-hex SHA-256 on `'validated'` rows)
+   - `payload_digest` (`text`, 64-hex SHA-256 required on `'validated'` rows, nullable on uncanonicalizable `'needs_review'`)
    - `request_digest` (`text`, `NOT NULL`, 64-hex SHA-256)
-   - `idempotency_key` (`uuid`, `NOT NULL`, `UNIQUE (actor_id, idempotency_key)`)
+   - `idempotency_key` (`uuid`, `NOT NULL`, `UNIQUE (actor_id, source_operation, idempotency_key)`)
    - `created_at` (`timestamptz`, `NOT NULL DEFAULT now()`)
 2. **Database Security & Immutability Controls:**
    - `ALTER TABLE public.evidence_validation_results ENABLE ROW LEVEL SECURITY;`
-   - `REVOKE ALL ON public.evidence_validation_results FROM PUBLIC, anon, authenticated;`
+   - `REVOKE ALL ON public.evidence_validation_results FROM PUBLIC, anon, authenticated, service_role;`
    - `GRANT SELECT ON public.evidence_validation_results TO authenticated;`
-   - `GRANT SELECT, INSERT ON public.evidence_validation_results TO service_role;` (or RPC-only `EXECUTE` for `service_role`)
+   - `GRANT SELECT, INSERT ON public.evidence_validation_results TO service_role;` (writes performed via `create_evidence_validation_atomic` / `ingest_validated_evidence_atomic` `SECURITY DEFINER` RPCs)
    - RLS policy `evidence_validation_select_own`: `FOR SELECT TO authenticated USING (candidate_id = (select auth.uid()) AND actor_id = (select auth.uid()))`
-   - `BEFORE UPDATE OR DELETE` immutability trigger raising `42501` (subject to `AD-01` `resolved_evidence_id` linking lock).
+   - `BEFORE UPDATE OR DELETE` immutability trigger (`prevent_immutable_row_mutation()`) raising `42501` unconditionally.
 3. **Round-Trip & Read Validation Parity (`M2-COR-07`):**
    - `saveForUser` stores normalized (`trimmed`, `null`-when-blank) values so `POST` result and subsequent `GET` return identical `submittedEventId` (`undefined` or trimmed string, never `"unknown"`), `evidenceReference`, `payloadDigest`, `status`, `valid`, `issues`, and `createdAt`.
-   - `findForUser` validates every element of `row.issues` against `{ field: nonEmptyString, code: validValidationIssueCode, message: nonEmptyString }` and throws an explicit retrieval error (`503 SERVICE_UNAVAILABLE` or `500 INTERNAL_ERROR`) if persisted JSONB is corrupted.
+   - `findForUser` validates every element of `row.issues` with Zod `{ field: string().min(1), code: validationIssueCodeSchema, message: string().min(1) }` and throws `500 INTERNAL_ERROR` if persisted JSONB is corrupted.
 
 ---
 
@@ -226,12 +230,6 @@ Member 2's corrective implementation can be accepted only when **all** of the fo
 
 Member 2 **cannot resume implementation** until:
 1. **Member 3 completes Part D read-only live verification** ([`docs/member-1-infrastructure-decision-register.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-infrastructure-decision-register.md) Section 6) confirming `schema_migrations`, `pg_default_acl`, `public.evidence_events` row count (`0` rows / single writer for `AD-06`), and storage inventory.
-2. **Project Lead resolves the remaining technical locks in [`docs/provisional-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/provisional-architecture-decisions.md):**
-   - `AD-01`: UUID minting owner & `resolved_evidence_id` linking mechanism under append-only triggers.
-   - `AD-02`: `payload_digest` nullability on `422` rows & revalidation cardinality.
-   - `AD-03`: Replay HTTP status for `422` rows (`200` vs `422`) & exact validation `request_digest` inputs.
-   - `AD-04`: `AuthResult` `403` vs `"unassigned"` representation & `app_metadata.roles[]` retirement.
-   - `AD-05`: Confirm `404` updates in `lib/proof/orchestrator.ts` & `POST /api/proofs` foreign `evidenceIds`.
-   - `AD-07`: Validation response `{ data }` wrapper vs unwrapped `201`/`422`, exact `lib/validation/*` filenames, and `server-only` timing.
-3. **Member 3 applies approved Phase 1 migrations** (`pg_default_acl` + `evidence_events` ownership/RLS, hardened `20261229000000` proof/key/disclosure/audit DDL, and reconciled `evidence_validation_results` DDL) and **Ops provisions `.env.local` secrets & Auth principals**.
+2. **Architecture freeze (`AD-01`–`AD-07`) COMPLETED** in [`docs/member-1-final-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-final-architecture-decisions.md) (`AVRL-F26` resolved).
+3. **Member 3 executes staging Migration 1 & Migration 2** from [`docs/avrl/staging-migration-design.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/avrl/staging-migration-design.md) (`pg_default_acl` + `evidence_events` ownership/RLS + reconciled `evidence_validation_results` DDL & RPCs) and **Ops provisions staging `.env.staging.local` secrets & Auth principals**.
 4. **Project Lead explicitly ends Member 2's pause** via a bounded implementation assignment referencing the locked specification.
