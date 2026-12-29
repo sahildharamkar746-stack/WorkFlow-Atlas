@@ -1,10 +1,11 @@
-import { createEvidenceHandlers } from "@/lib/evidence/handlers";
-import { evidenceRepository } from "@/lib/evidence/repository";
+import { evidenceContainmentResponse } from "@/lib/evidence/handlers";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-const handlers = createEvidenceHandlers(evidenceRepository);
 
-export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
-  const { id } = await context.params;
-  return handlers.get(id);
+export async function GET(
+  _request: Request,
+  _context: { params: Promise<{ id: string }> },
+): Promise<Response> {
+  return evidenceContainmentResponse();
 }

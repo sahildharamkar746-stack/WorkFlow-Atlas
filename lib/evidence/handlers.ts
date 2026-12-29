@@ -19,6 +19,22 @@ function internalError(): Response {
   return errorResponse(500, { code: "INTERNAL_ERROR", message: "Unable to process evidence request" });
 }
 
+/**
+ * Returns HTTP 503 for /api/evidence* endpoints during Cycle 002 security containment
+ * before any Supabase client initialization, query, or write executes.
+ */
+export function evidenceContainmentResponse(): Response {
+  return Response.json(
+    {
+      error: {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Evidence API is temporarily disabled pending security containment.",
+      },
+    },
+    { status: 503 },
+  );
+}
+
 export function createEvidenceHandlers(repository: EvidenceRepository) {
   return {
     async create(request: Request): Promise<Response> {
