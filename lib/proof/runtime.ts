@@ -8,7 +8,7 @@ import { createDisclosureAuthorizationService } from "@/lib/disclosure/authoriza
 import { createProofHandlers } from "@/lib/proof/handlers";
 import { ProofOrchestrationService } from "@/lib/proof/orchestrator";
 import {
-  CompositeKeyResolver,
+  AuthoritativeKeyResolver,
   SupabaseAuditRepository,
   SupabaseDisclosureRepository,
   SupabaseEvidenceReadAdapter,
@@ -34,6 +34,41 @@ function createMissingConfigResponse(): Response {
     },
     { status: 503 },
   );
+}
+
+/**
+ * Resolves the authoritative key resolver for runtime verification and signing.
+ * When a database key resolver is present, database key lifecycle state is strictly
+ * authoritative: stale environment entries never override DB states or DB errors,
+ * and keys absent from the database fail closed as unknown.
+ */
+export function buildRuntimeKeyResolver(options: {
+  dbResolver?: KeyResolver;
+  env?: Record<string, string | undefined>;
+}): KeyResolver {
+  const env = options.env ?? process.env;
+  let envResolver: StaticKeyResolver | null = null;
+  let envKeyParseError: string | null = null;
+
+  try {
+    envResolver = createPublicKeyResolverFromEnv(env);
+  } catch {
+    envKeyParseError = "Public key registry environment configuration is invalid";
+  }
+
+  if (envKeyParseError) {
+    return createFailClosedKeyResolver(envKeyParseError);
+  }
+
+  if (options.dbResolver) {
+    return new AuthoritativeKeyResolver({
+      primary: options.dbResolver,
+      fallback: envResolver ?? undefined,
+      allowFallbackWhenPrimaryMissing: false,
+    });
+  }
+
+  return envResolver ?? new StaticKeyResolver([]);
 }
 
 /**
@@ -75,22 +110,10 @@ export function createRuntimeProofHandlers(
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
 
-  const resolvers: KeyResolver[] = [];
-  let envKeyParseError: string | null = null;
-  try {
-    const envResolver = createPublicKeyResolverFromEnv(env);
-    if (envResolver) resolvers.push(envResolver);
-  } catch {
-    envKeyParseError = "Public key registry environment configuration is invalid";
-  }
-
-  resolvers.push(new SupabaseKeyResolver(client));
-
-  const keyResolver: KeyResolver = envKeyParseError
-    ? createFailClosedKeyResolver(envKeyParseError)
-    : resolvers.length > 0
-      ? new CompositeKeyResolver(resolvers)
-      : new StaticKeyResolver([]);
+  const keyResolver = buildRuntimeKeyResolver({
+    dbResolver: new SupabaseKeyResolver(client),
+    env,
+  });
 
   const authenticator = createEnvAuthenticator(env);
   const signingBoundary = createEnvSigningBoundary({ keyResolver, env });

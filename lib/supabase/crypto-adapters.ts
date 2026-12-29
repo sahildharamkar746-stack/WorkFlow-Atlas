@@ -145,7 +145,58 @@ export class SupabaseKeyResolver implements KeyResolver {
     if (!data) {
       return null;
     }
-    return mapKeyRowToKeyRecord(data as CryptoSigningKeyRow);
+    const mapped = mapKeyRowToKeyRecord(data as CryptoSigningKeyRow);
+    if (mapped.keyId !== keyId) {
+      throw new KeyRegistryError("INVALID_KEY_RECORD", "Database key record keyId does not match requested keyId");
+    }
+    return mapped;
+  }
+}
+
+export interface AuthoritativeKeyResolverOptions {
+  primary: KeyResolver;
+  fallback?: KeyResolver;
+  /**
+   * When false (the security-safe default), a key missing from the primary database registry
+   * fails closed as unknown (null) rather than falling back to static environment configuration.
+   */
+  allowFallbackWhenPrimaryMissing?: boolean;
+}
+
+/**
+ * Enforces database-authoritative key lifecycle resolution.
+ * Never swallows primary lookup failures and never permits fallback/env keys
+ * to override any database-recorded lifecycle state.
+ */
+export class AuthoritativeKeyResolver implements KeyResolver {
+  private readonly primary: KeyResolver;
+  private readonly fallback?: KeyResolver;
+  private readonly allowFallbackWhenPrimaryMissing: boolean;
+
+  constructor(options: AuthoritativeKeyResolverOptions) {
+    this.primary = options.primary;
+    this.fallback = options.fallback;
+    this.allowFallbackWhenPrimaryMissing = options.allowFallbackWhenPrimaryMissing ?? false;
+  }
+
+  async resolveKey(keyId: string): Promise<KeyRecord | null> {
+    const primaryRecord = await this.primary.resolveKey(keyId);
+    if (primaryRecord !== null) {
+      if (primaryRecord.keyId !== keyId) {
+        throw new KeyRegistryError("INVALID_KEY_RECORD", "Authoritative keyId mismatch");
+      }
+      return primaryRecord;
+    }
+
+    if (!this.allowFallbackWhenPrimaryMissing || !this.fallback) {
+      return null;
+    }
+
+    const fallbackRecord = await this.fallback.resolveKey(keyId);
+    if (fallbackRecord !== null && fallbackRecord.keyId !== keyId) {
+      throw new KeyRegistryError("INVALID_KEY_RECORD", "Fallback keyId mismatch");
+    }
+    return fallbackRecord;
   }
 }
 
@@ -351,6 +402,7 @@ export class SupabaseProofRepository implements ProofRepository {
       .from("evidence_proofs")
       .select("*", { count: "exact" })
       .eq("candidate_id", params.candidateId)
+      .not("evidence_ids", "eq", "{}")
       .containedBy("evidence_ids", shared)
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
@@ -361,6 +413,7 @@ export class SupabaseProofRepository implements ProofRepository {
         .from("evidence_proofs")
         .select("*", { count: "exact", head: true })
         .eq("candidate_id", params.candidateId)
+        .not("evidence_ids", "eq", "{}")
         .containedBy("evidence_ids", shared);
       if (!countResult.error && countResult.count !== null && params.offset >= countResult.count) {
         return { data: [], total: countResult.count };
@@ -379,6 +432,69 @@ export class SupabaseProofRepository implements ProofRepository {
     return {
       data: filtered,
       total: count,
+    };
+  }
+}
+
+interface AtomicProofRpcRow extends ProofRow {
+  idempotent_replay: boolean;
+}
+
+/**
+ * Atomic PostgreSQL RPC-backed proof repository that commits evidence_proofs and
+ * evidence_proof_items inside a single database transaction (pending Member 3 migration
+ * of create_evidence_proof_atomic).
+ */
+export class SupabaseAtomicProofRepository extends SupabaseProofRepository {
+  private readonly rpcClient: UntypedSupabaseClient;
+  private readonly reuseActiveByDigest: boolean;
+
+  constructor(client: UntypedSupabaseClient, options: { reuseActiveByDigest?: boolean } = {}) {
+    super(client);
+    this.rpcClient = client;
+    this.reuseActiveByDigest = options.reuseActiveByDigest ?? true;
+  }
+
+  override async createProof(input: CreateProofArtifactInput): Promise<ProofCreateResult> {
+    const { data, error } = await this.rpcClient.rpc("create_evidence_proof_atomic", {
+      p_candidate_id: input.candidateId,
+      p_actor_id: input.actorId,
+      p_crypto_schema_version: input.cryptoSchemaVersion,
+      p_signature_algorithm: input.signatureAlgorithm,
+      p_canonicalization: input.canonicalization,
+      p_digest_algorithm: input.digestAlgorithm,
+      p_key_id: input.keyId,
+      p_evidence_schema_version: input.evidenceSchemaVersion,
+      p_evidence_ids: [...input.evidenceIds],
+      p_evidence_digest: input.evidenceDigest,
+      p_signed_message_digest: input.signedMessageDigest,
+      p_proof_artifact_digest: input.proofArtifactDigest,
+      p_signature: input.signature,
+      p_idempotency_key: input.idempotencyKey,
+      p_request_digest: input.requestDigest,
+      p_reuse_active_by_digest: this.reuseActiveByDigest,
+    });
+
+    if (error) {
+      if (error.code === "23505" || error.message?.includes("IDEMPOTENCY_CONFLICT")) {
+        throw new ProofIdempotencyConflictError();
+      }
+      throw new Error("Atomic proof persistence failed");
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row !== "object") {
+      throw new Error("Atomic proof persistence returned no record");
+    }
+
+    const rpcRow = row as AtomicProofRpcRow;
+    if (typeof rpcRow.idempotent_replay !== "boolean") {
+      throw new Error("Atomic proof persistence omitted idempotency status");
+    }
+
+    return {
+      artifact: mapProofRowToArtifact(rpcRow),
+      idempotentReplay: rpcRow.idempotent_replay,
     };
   }
 }
