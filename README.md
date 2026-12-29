@@ -1,6 +1,6 @@
 # WorkFlow-Atlas
 
-The backend provides a Next.js App Router API for storing and retrieving evidence events. The existing contracts in `types/evidence.ts` remain unchanged. Cryptography and proof generation are outside this implementation.
+The backend provides a Next.js App Router API for storing and retrieving evidence events, together with RFC 8785 canonicalization, SHA-256 digests, PureEdDSA (Ed25519) signing and verification orchestration, disclosure-scoped proof access, and audit event recording. The existing contracts in `types/evidence.ts` remain unchanged. See [docs/crypto-integration-contract.md](docs/crypto-integration-contract.md) and [docs/crypto-persistence-schema-proposal.md](docs/crypto-persistence-schema-proposal.md) for integration contracts and pending database/schema approvals.
 
 ## Local setup
 
@@ -89,3 +89,15 @@ Errors have the `EvidenceApiError` shape. Invalid JSON, fields, pagination, or U
 The API request and response types live in `types/evidence-api.ts` and `types/evidence.ts`. Runtime input rules live in `lib/validation/evidence.ts`. Changes to accepted values or field constraints need coordination with the validation owner. The contract tests check the parsed TypeScript shape and representative values.
 
 The repository maps camelCase API fields to the `evidence_events` columns in the migration above. Changes to columns, allowed values, or database constraints need agreement with the database owner before migration. The repository converts stored timestamps to UTC for responses. Unit tests exercise the adapter with a mocked Supabase client and do not establish compatibility with an unreviewed schema change.
+
+## Cryptographic Proof & Verification API
+
+Authenticated endpoints for proof generation, retrieval, independent verification, and public key resolution live under:
+
+- `POST /api/proofs` & `GET /api/proofs`
+- `GET /api/proofs/{id}`
+- `POST /api/proofs/{id}/verify`
+- `POST /api/proofs/verify`
+- `GET /api/crypto/keys/{keyId}`
+
+Full contract details, signing boundary environment variables (`WORKFLOW_ATLAS_SIGNING_KEY_ID`, `WORKFLOW_ATLAS_SIGNING_PRIVATE_KEY_PEM`, `WORKFLOW_ATLAS_PUBLIC_KEYS_JSON`, `SUPABASE_ANON_KEY`), trust-boundary requirements, and pending Member 2 / Member 3 / Member 4 blockers are documented in `docs/crypto-integration-contract.md` and `docs/crypto-persistence-schema-proposal.md`.
