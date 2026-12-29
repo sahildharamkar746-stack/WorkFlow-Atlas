@@ -112,7 +112,9 @@ export function validateUploadedEvidenceFile(file: UploadedEvidenceFile, declare
   }
 
   if (declared !== undefined) {
-    const metadata = declared && typeof declared === "object" ? declared as Record<string, unknown> : {};
+    const metadata = declared && typeof declared === "object" && !Array.isArray(declared)
+      ? declared as Record<string, unknown>
+      : {};
     if (metadata.fileName !== file.fileName) add(issues, "file.fileName", "invalid_field", "Declared file name does not match the uploaded file.");
     if (typeof metadata.contentType !== "string" || mimeBase(metadata.contentType) !== contentType) {
       add(issues, "file.contentType", "file_mime_mismatch", "Declared MIME type does not match the uploaded file MIME type.");
@@ -124,8 +126,8 @@ export function validateUploadedEvidenceFile(file: UploadedEvidenceFile, declare
 
 export function validateEvidenceSubmission(input: unknown, now = new Date(), uploadedFile?: UploadedEvidenceFile): EvidenceValidationResult {
   const issues: ValidationIssue[] = [];
-  const body = input && typeof input === "object" ? input as Record<string, unknown> : {};
-  const event = body.event && typeof body.event === "object" ? body.event as Record<string, unknown> : {};
+  const body = input && typeof input === "object" && !Array.isArray(input) ? input as Record<string, unknown> : {};
+  const event = body.event && typeof body.event === "object" && !Array.isArray(body.event) ? body.event as Record<string, unknown> : {};
 
   if (!nonEmpty(body.candidateId)) add(issues, "candidateId", "required_field", "candidateId is required.");
   if (body.schemaVersion !== EVIDENCE_SCHEMA_VERSION) add(issues, "schemaVersion", "unsupported_schema_version", `schemaVersion must be ${EVIDENCE_SCHEMA_VERSION}.`);
@@ -133,9 +135,15 @@ export function validateEvidenceSubmission(input: unknown, now = new Date(), upl
   for (const field of ["id", "title", "description", "timestamp", "evidenceReference"] as const) {
     if (!nonEmpty(event[field])) add(issues, `event.${field}`, "required_field", `${field} is required.`);
   }
-  if (!EVENT_TYPES.has(String(event.eventType))) add(issues, "event.eventType", "unsupported_event_type", "eventType is not supported.");
-  if (!SOURCES.has(String(event.source))) add(issues, "event.source", "unsupported_source", "source is not supported.");
-  if (!PERSONAS.has(String(event.persona))) add(issues, "event.persona", "invalid_field", "persona is not supported.");
+  if (typeof event.eventType !== "string" || !EVENT_TYPES.has(event.eventType)) {
+    add(issues, "event.eventType", "unsupported_event_type", "eventType is not supported.");
+  }
+  if (typeof event.source !== "string" || !SOURCES.has(event.source)) {
+    add(issues, "event.source", "unsupported_source", "source is not supported.");
+  }
+  if (typeof event.persona !== "string" || !PERSONAS.has(event.persona)) {
+    add(issues, "event.persona", "invalid_field", "persona is not supported.");
+  }
   if (typeof event.durationMinutes !== "number" || !Number.isInteger(event.durationMinutes) || event.durationMinutes < 0) {
     add(issues, "event.durationMinutes", "invalid_field", "durationMinutes must be a non-negative integer.");
   }
