@@ -10,6 +10,7 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:staging:live": "node scripts/run-live-staging-security.mjs",
     "test:watch": "vitest"
   },
   "dependencies": {

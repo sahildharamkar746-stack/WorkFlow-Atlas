@@ -88,6 +88,8 @@ export function createRuntimeProofHandlers(
       createProof: unavailable,
       listProofs: unavailable,
       getProof: unavailable,
+      transitionProofStatus: unavailable,
+      revokeProof: unavailable,
       verifyStoredProof: unavailable,
       verifyStandaloneProof: unavailable,
       getPublicKey: async (keyId: string) => {

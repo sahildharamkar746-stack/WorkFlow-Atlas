@@ -50,3 +50,8 @@ export const verifyStandaloneProofRequestSchema = z.object({
   disclosureId: uuidSchema.optional(),
   allowRotatedDuringGrace: z.boolean().optional(),
 }).strict();
+
+export const transitionProofStatusRequestSchema = z.object({
+  status: z.enum(["superseded", "revoked"]),
+  reason: z.string().trim().min(1, "reason must not be empty").max(256, "reason must not exceed 256 characters").optional(),
+}).strict();

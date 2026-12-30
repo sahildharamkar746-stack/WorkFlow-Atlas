@@ -14,6 +14,7 @@ import type { EvidenceEvent, ProofRecord } from "@/types/evidence";
 export const PROOF_ORCHESTRATOR_VERSION = "proof-orchestrator-v1" as const;
 
 export type ProofArtifactStatus = "active" | "superseded" | "revoked";
+export type ProofLifecycleTargetStatus = "superseded" | "revoked";
 
 export interface ProofArtifact {
   id: string;
@@ -43,6 +44,11 @@ export interface CreateProofRequest {
   evidenceIds: string[];
   /** Optional explicit candidateId; when supplied it must match the authenticated candidate actor. */
   candidateId?: string;
+}
+
+export interface TransitionProofStatusRequest {
+  status: ProofLifecycleTargetStatus;
+  reason?: string;
 }
 
 export interface CreateProofResponse {

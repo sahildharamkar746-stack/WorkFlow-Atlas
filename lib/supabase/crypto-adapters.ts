@@ -13,6 +13,8 @@ import {
   type OwnedEvidenceRecord,
   type ProofCreateResult,
   type ProofRepository,
+  type ProofTransitionResult,
+  type TransitionProofStatusInput,
 } from "@/lib/proof/repository";
 import { toEvidenceEvent } from "@/lib/evidence/repository";
 import type { EvidenceRow } from "@/lib/supabase/server";
@@ -438,6 +440,14 @@ export class SupabaseProofRepository implements ProofRepository {
       total: count,
     };
   }
+
+  async transitionStatus(_input: TransitionProofStatusInput): Promise<ProofTransitionResult> {
+    throw new ProofPersistenceError(
+      503,
+      "SERVICE_UNAVAILABLE",
+      "Atomic proof lifecycle transition RPC is required for status updates",
+    );
+  }
 }
 
 interface AtomicProofRpcRow extends ProofRow {
@@ -520,6 +530,58 @@ export class SupabaseAtomicProofRepository extends SupabaseProofRepository {
     return {
       artifact: mapProofRowToArtifact(rpcRow),
       idempotentReplay: rpcRow.idempotent_replay,
+    };
+  }
+
+  override async transitionStatus(input: TransitionProofStatusInput): Promise<ProofTransitionResult> {
+    const { data, error } = await this.rpcClient.rpc("transition_evidence_proof_status_atomic", {
+      p_proof_id: input.proofId,
+      p_candidate_id: input.candidateId,
+      p_actor_id: input.actorId,
+      p_target_status: input.targetStatus,
+      p_reason: input.reason ?? null,
+    });
+
+    if (error) {
+      const msg = error.message ?? "";
+      if (error.code === "42501") {
+        if (msg.includes("PROOF_OWNERSHIP_OR_EXISTENCE_FAILED")) {
+          throw new ProofPersistenceError(404, "NOT_FOUND", "Proof not found");
+        }
+        if (msg.includes("CANDIDATE_OWNERSHIP_REQUIRED") || msg.includes("PROOF_TRANSITION_FORBIDDEN")) {
+          throw new ProofPersistenceError(403, "FORBIDDEN", "Not authorized to transition this proof");
+        }
+        if (msg.includes("PROOF_REVOKED_TERMINAL")) {
+          throw new ProofPersistenceError(409, "CONFLICT", "Revoked proofs are terminal and cannot transition");
+        }
+        if (msg.includes("INVALID_PROOF_STATUS_TRANSITION")) {
+          throw new ProofPersistenceError(409, "CONFLICT", "Invalid proof lifecycle transition");
+        }
+      }
+      if (error.code === "22023") {
+        throw new ProofPersistenceError(400, "INVALID_REQUEST", "Invalid proof lifecycle transition input");
+      }
+      throw new Error("Atomic proof lifecycle transition failed");
+    }
+
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!row || typeof row !== "object") {
+      throw new Error("Atomic proof lifecycle transition returned no record");
+    }
+
+    const rpcRow = row as ProofRow & { previous_status?: ProofArtifactStatus };
+    if (
+      rpcRow.previous_status !== "active" &&
+      rpcRow.previous_status !== "superseded" &&
+      rpcRow.previous_status !== "revoked"
+    ) {
+      throw new Error("Atomic proof lifecycle transition omitted previous_status");
+    }
+
+    return {
+      artifact: mapProofRowToArtifact(rpcRow),
+      previousStatus: rpcRow.previous_status,
+      auditRecorded: true,
     };
   }
 }

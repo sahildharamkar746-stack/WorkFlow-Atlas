@@ -85,4 +85,101 @@ describe("AVRL Cycle 003 SQL Migrations (F02 -> F04 -> F07(+F05) -> F01)", () =>
     expect(grantBlock).not.toContain("crypto_signing_keys");
     expect(grantBlock).not.toContain("evidence_proof_idempotency_aliases");
   });
+
+  it("Migration 5 (F02 strict SELECT-only correction) direct-grant migration-source check leaves direct SELECT-only service_role grants across all 5 RPC-written tables and matches live denial coverage", () => {
+    const rpcTables = [
+      "evidence_events",
+      "evidence_validation_results",
+      "evidence_proofs",
+      "evidence_proof_items",
+      "evidence_proof_idempotency_aliases",
+    ] as const;
+
+    const m5 = readMigration("20261229050000_revoke_evidence_proofs_service_role_update.sql");
+    const m7 = readMigration("20261229070000_create_proof_lifecycle_transition_rpc.sql");
+    expect(m5).not.toMatch(/create\s+(or\s+replace\s+)?function/i);
+    expect(m5).not.toMatch(/grant\s+/i);
+
+    // Direct-grant migration-source check across Migrations 1-5 + 7:
+    // This parser evaluates direct GRANT/REVOKE statements targeting `service_role` only.
+    // It does not evaluate PostgreSQL's complete effective ACL model (such as ALTER DEFAULT
+    // PRIVILEGES, role membership/inheritance, object ownership, or PUBLIC privileges).
+    const allSql = [
+      m1,
+      m2,
+      m3,
+      m4,
+      m5,
+      m7,
+    ].join("\n");
+
+    const directServiceRolePrivs = new Map<string, Set<string>>(
+      rpcTables.map((t) => [t, new Set<string>()]),
+    );
+
+    const stmtRegex = /(revoke|grant)\s+([^;]+?)\s+on\s+(?:table\s+)?public\.([a-z0-9_]+)\s+(from|to)\s+([^;]+);/gi;
+    for (const match of allSql.matchAll(stmtRegex)) {
+      const action = match[1].toLowerCase();
+      const privList = match[2].toUpperCase().split(",").map((s) => s.trim());
+      const table = match[3].toLowerCase();
+      const targetRoles = match[5]
+        .toLowerCase()
+        .split(",")
+        .map((r) => r.trim().replace(/^(?:role|group)\s+/, "").replace(/^"(.+)"$/, "$1"));
+      if (!directServiceRolePrivs.has(table) || !targetRoles.some((role) => role === "service_role")) {
+        continue;
+      }
+      const set = directServiceRolePrivs.get(table)!;
+      if (action === "revoke" && privList.some((p) => p === "ALL" || p === "ALL PRIVILEGES")) {
+        set.clear();
+      } else if (action === "revoke") {
+        for (const p of privList) set.delete(p);
+      } else if (action === "grant") {
+        for (const p of privList) set.add(p);
+      }
+    }
+
+    for (const table of rpcTables) {
+      expect(Array.from(directServiceRolePrivs.get(table)!)).toEqual(["SELECT"]);
+    }
+
+    // Structural verification of tests/live-staging-security.test.ts 5-table write-denial matrix & repeatability
+    const liveTestSource = readFileSync(
+      join(process.cwd(), "tests", "live-staging-security.test.ts"),
+      "utf8",
+    );
+    for (const table of rpcTables) {
+      for (const op of ["insert", "update", "delete"] as const) {
+        const pattern = new RegExp(
+          `svc\\s*\\.from\\(["']${table}["']\\)\\s*\\.${op}\\((?:(?!\\.from\\()[\\s\\S])*?\\.code\\)\\.toBe\\("42501"\\)`,
+          "m",
+        );
+        expect(liveTestSource, `Expected svc ${op} -> 42501 assertion on ${table}`).toMatch(pattern);
+      }
+    }
+    expect(liveTestSource).toContain("UNVERIFIED");
+    expect(liveTestSource).not.toMatch(/["'][0-9a-f]["']\.repeat\(64\)/i);
+  });
+
+  it("Migration 7 (Cycle 004 F05) defines transition_evidence_proof_status_atomic with SECURITY DEFINER, L1 lock, A2 ownership, and atomic audit without table GRANTs", () => {
+    const m7 = readMigration("20261229070000_create_proof_lifecycle_transition_rpc.sql");
+    expect(m7).toContain("create or replace function public.transition_evidence_proof_status_atomic(");
+    expect(m7).toContain("security definer");
+    expect(m7).toContain("set search_path = pg_catalog, public");
+    expect(m7).toContain("owner to postgres");
+    expect(m7).toContain("from public, anon, authenticated, service_role;");
+    expect(m7).toContain("to service_role;");
+    expect(m7).not.toMatch(/grant\s+execute\s+on\s+function\b[\s\S]*?\bto\s+(?:public|anon|authenticated)\b/i);
+    expect(m7).toContain("if p_actor_id <> p_candidate_id then");
+    expect(m7).toContain("CANDIDATE_OWNERSHIP_REQUIRED");
+    expect(m7).not.toContain("p_actor_role");
+    expect(m7).not.toMatch(/'service'/i);
+    expect(m7).toContain("hashtextextended('proof:' || p_candidate_id::text, 0)");
+    expect(m7).toContain("PROOF_OWNERSHIP_OR_EXISTENCE_FAILED");
+    expect(m7).toContain("PROOF_REVOKED_TERMINAL");
+    expect(m7).toContain("INVALID_PROOF_STATUS_TRANSITION");
+    expect(m7).toContain("insert into public.proof_audit_events");
+    expect(m7).not.toMatch(/grant\s+(?:select|insert|update|delete|all)\s+on\s+table/i);
+    expect(m7).not.toMatch(/create\s+policy\b/i);
+  });
 });

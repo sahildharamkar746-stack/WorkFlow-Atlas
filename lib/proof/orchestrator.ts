@@ -32,6 +32,7 @@ import {
   type ProofArtifact,
   type ProofTrustBoundaryNotice,
   type ProofVerificationReport,
+  type TransitionProofStatusRequest,
   type VerifyStandaloneProofRequest,
   type VerifyStoredProofRequest,
 } from "@/types/proof";
@@ -898,5 +899,104 @@ export class ProofOrchestrationService {
     });
 
     return buildProofVerificationReport({ cryptoResult });
+  }
+
+  async transitionProofStatus(params: {
+    actor: AuthenticatedActor;
+    proofId: string;
+    request: TransitionProofStatusRequest;
+  }): Promise<ProofArtifact> {
+    const { actor, proofId, request } = params;
+
+    if (actor.role !== "candidate") {
+      await this.safeRecordAudit({
+        eventType: "PROOF_ACCESS_DENIED",
+        actorId: actor.userId,
+        actorRole: actor.role,
+        errorCode: "FORBIDDEN",
+        evidenceIds: [],
+        metadata: {
+          operation: "transitionProofStatus",
+          reason: "role_not_candidate",
+          targetStatus: request.status,
+          unverifiedProofId: proofId,
+        },
+      });
+      throw new ProofOrchestrationError(403, "FORBIDDEN", "Only candidates may update lifecycle status for their proofs");
+    }
+
+    const proof = await this.proofRepository.getById(proofId);
+    if (!proof || proof.candidateId !== actor.userId) {
+      await this.safeRecordAudit({
+        eventType: "PROOF_ACCESS_DENIED",
+        actorId: actor.userId,
+        actorRole: actor.role,
+        ...(proof ? { proofId: proof.id, candidateId: proof.candidateId, evidenceIds: proof.evidenceIds } : { evidenceIds: [] }),
+        errorCode: "FORBIDDEN",
+        metadata: {
+          operation: "transitionProofStatus",
+          targetStatus: request.status,
+          ...(!proof ? { unverifiedProofId: proofId } : {}),
+        },
+      });
+      throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
+    }
+
+    if (proof.status === "revoked") {
+      throw new ProofOrchestrationError(409, "CONFLICT", "Revoked proofs are terminal and cannot transition");
+    }
+
+    const allowed =
+      (proof.status === "active" && (request.status === "superseded" || request.status === "revoked")) ||
+      (proof.status === "superseded" && request.status === "revoked");
+
+    if (!allowed) {
+      throw new ProofOrchestrationError(
+        409,
+        "CONFLICT",
+        `Cannot transition proof from ${proof.status} to ${request.status}`,
+      );
+    }
+
+    let transitioned;
+    try {
+      transitioned = await this.proofRepository.transitionStatus({
+        proofId: proof.id,
+        candidateId: actor.userId,
+        actorId: actor.userId,
+        actorRole: "candidate",
+        targetStatus: request.status,
+        reason: request.reason,
+      });
+    } catch (err) {
+      if (err instanceof ProofPersistenceError) {
+        throw new ProofOrchestrationError(err.status, err.code, err.message);
+      }
+      throw err;
+    }
+
+    if (!transitioned.auditRecorded) {
+      await this.safeRecordAudit({
+        eventType: transitioned.artifact.status === "revoked" ? "PROOF_REVOKED" : "PROOF_SUPERSEDED",
+        actorId: actor.userId,
+        actorRole: actor.role,
+        proofId: transitioned.artifact.id,
+        candidateId: transitioned.artifact.candidateId,
+        keyId: transitioned.artifact.keyId,
+        evidenceIds: transitioned.artifact.evidenceIds,
+        evidenceDigest: transitioned.artifact.evidenceDigest,
+        signedMessageDigest: transitioned.artifact.signedMessageDigest,
+        proofArtifactDigest: transitioned.artifact.proofArtifactDigest,
+        trustedAnchorRecordedAt: transitioned.artifact.verifiedAt,
+        metadata: {
+          operation: "transitionProofStatus",
+          previousStatus: transitioned.previousStatus,
+          newStatus: transitioned.artifact.status,
+          ...(request.reason !== undefined ? { reason: request.reason } : {}),
+        },
+      });
+    }
+
+    return transitioned.artifact;
   }
 }

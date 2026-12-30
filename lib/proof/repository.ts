@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ApiErrorCode } from "@/types/api-error";
 import type { EvidenceEvent } from "@/types/evidence";
-import type { ProofArtifact, ProofArtifactStatus } from "@/types/proof";
+import type { ProofArtifact, ProofArtifactStatus, ProofLifecycleTargetStatus } from "@/types/proof";
 
 export class ProofIdempotencyConflictError extends Error {
   constructor(message = "Idempotency-Key has already been used for a different proof payload") {
@@ -46,6 +46,21 @@ export interface ProofCreateResult {
   idempotentReplay: boolean;
 }
 
+export interface TransitionProofStatusInput {
+  proofId: string;
+  candidateId: string;
+  actorId: string;
+  actorRole: "candidate";
+  targetStatus: ProofLifecycleTargetStatus;
+  reason?: string;
+}
+
+export interface ProofTransitionResult {
+  artifact: ProofArtifact;
+  previousStatus: ProofArtifactStatus;
+  auditRecorded: boolean;
+}
+
 export interface ProofRepository {
   findByIdempotencyKey(candidateId: string, idempotencyKey: string): Promise<ProofArtifact | null>;
   findActiveByRequestDigest(params: {
@@ -66,6 +81,7 @@ export interface ProofRepository {
     limit: number;
     offset: number;
   }): Promise<{ data: ProofArtifact[]; total: number }>;
+  transitionStatus(input: TransitionProofStatusInput): Promise<ProofTransitionResult>;
 }
 
 export interface OwnedEvidenceRecord {
@@ -150,6 +166,46 @@ export class InMemoryProofRepository implements ProofRepository {
     return { artifact: cloneArtifact(artifact), idempotentReplay: false };
   }
 
+  async transitionStatus(input: TransitionProofStatusInput): Promise<ProofTransitionResult> {
+    if (input.actorRole === "candidate" && input.actorId !== input.candidateId) {
+      throw new ProofPersistenceError(403, "FORBIDDEN", "Candidate ownership is required");
+    }
+
+    const existing = this.proofsById.get(input.proofId);
+    if (!existing || existing.candidateId !== input.candidateId) {
+      throw new ProofPersistenceError(404, "NOT_FOUND", "Proof not found");
+    }
+
+    if (existing.status === "revoked") {
+      throw new ProofPersistenceError(409, "CONFLICT", "Revoked proofs are terminal and cannot transition");
+    }
+
+    const allowed =
+      (existing.status === "active" && (input.targetStatus === "superseded" || input.targetStatus === "revoked")) ||
+      (existing.status === "superseded" && input.targetStatus === "revoked");
+
+    if (!allowed) {
+      throw new ProofPersistenceError(
+        409,
+        "CONFLICT",
+        `Cannot transition proof from ${existing.status} to ${input.targetStatus}`,
+      );
+    }
+
+    const updated: ProofArtifact = {
+      ...existing,
+      evidenceIds: [...existing.evidenceIds],
+      status: input.targetStatus,
+    };
+    this.proofsById.set(existing.id, updated);
+
+    return {
+      artifact: cloneArtifact(updated),
+      previousStatus: existing.status,
+      auditRecorded: false,
+    };
+  }
+
   async getById(proofId: string): Promise<ProofArtifact | null> {
     const found = this.proofsById.get(proofId);
     return found ? cloneArtifact(found) : null;
@@ -181,6 +237,7 @@ export class InMemoryProofRepository implements ProofRepository {
       .filter(
         (proof) =>
           proof.candidateId === params.candidateId &&
+          proof.status === "active" &&
           proof.evidenceIds.length > 0 &&
           proof.evidenceIds.every((id) => sharedSet.has(id)),
       )

@@ -5,6 +5,7 @@ import {
   createProofRequestSchema,
   proofIdSchema,
   proofListQuerySchema,
+  transitionProofStatusRequestSchema,
   uuidSchema,
   verifyStandaloneProofRequestSchema,
   verifyStoredProofRequestSchema,
@@ -190,6 +191,60 @@ export function createProofHandlers(deps: ProofHandlersDependencies) {
           actor: auth.actor,
           proofId: parsedId.data,
           disclosureId: rawDisclosureId,
+        });
+        return Response.json({ data } satisfies ProofResponse);
+      } catch (err) {
+        return handleOrchestrationFailure(err);
+      }
+    },
+
+    async transitionProofStatus(request: Request, proofId: string): Promise<Response> {
+      const auth = await deps.authenticator.authenticate(request);
+      if (!auth.ok) {
+        return errorResponse(auth.status, auth.code, auth.message);
+      }
+
+      const parsedId = proofIdSchema.safeParse(proofId);
+      if (!parsedId.success) {
+        return invalidFromZod(parsedId.error);
+      }
+
+      const bodyResult = await readBoundedJsonBody(request, MAX_CREATE_PROOF_BODY_BYTES);
+      if (!bodyResult.ok) return bodyResult.response;
+
+      const parsed = transitionProofStatusRequestSchema.safeParse(bodyResult.value);
+      if (!parsed.success) {
+        return invalidFromZod(parsed.error);
+      }
+
+      try {
+        const data = await deps.orchestrator.transitionProofStatus({
+          actor: auth.actor,
+          proofId: parsedId.data,
+          request: parsed.data,
+        });
+        return Response.json({ data } satisfies ProofResponse);
+      } catch (err) {
+        return handleOrchestrationFailure(err);
+      }
+    },
+
+    async revokeProof(request: Request, proofId: string): Promise<Response> {
+      const auth = await deps.authenticator.authenticate(request);
+      if (!auth.ok) {
+        return errorResponse(auth.status, auth.code, auth.message);
+      }
+
+      const parsedId = proofIdSchema.safeParse(proofId);
+      if (!parsedId.success) {
+        return invalidFromZod(parsedId.error);
+      }
+
+      try {
+        const data = await deps.orchestrator.transitionProofStatus({
+          actor: auth.actor,
+          proofId: parsedId.data,
+          request: { status: "revoked" },
         });
         return Response.json({ data } satisfies ProofResponse);
       } catch (err) {
