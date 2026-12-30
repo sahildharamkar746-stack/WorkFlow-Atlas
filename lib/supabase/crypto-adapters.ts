@@ -1,11 +1,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { AuditRepository } from "@/lib/audit/repository";
 import { buildSafeAuditEvent } from "@/lib/audit/repository";
+import { constantTimeEqualSha256Hex } from "@/lib/crypto/hash";
 import { KeyRegistryError, validatePublicKeyRecord } from "@/lib/crypto/key-registry";
 import type { EncodedPublicKey, KeyRecord, KeyResolver } from "@/lib/crypto/key-resolver";
 import type { DisclosureRepository } from "@/lib/disclosure/authorization";
 import {
   ProofIdempotencyConflictError,
+  ProofPersistenceError,
   type CreateProofArtifactInput,
   type EvidenceReadPort,
   type OwnedEvidenceRecord,
@@ -313,7 +315,7 @@ export class SupabaseProofRepository implements ProofRepository {
     if (error?.code === "23505") {
       const existing = await this.findByIdempotencyKey(input.candidateId, input.idempotencyKey);
       if (existing) {
-        if (existing.requestDigest !== input.requestDigest) {
+        if (!constantTimeEqualSha256Hex(existing.requestDigest, input.requestDigest)) {
           throw new ProofIdempotencyConflictError();
         }
         return { artifact: existing, idempotentReplay: true };
@@ -402,6 +404,7 @@ export class SupabaseProofRepository implements ProofRepository {
       .from("evidence_proofs")
       .select("*", { count: "exact" })
       .eq("candidate_id", params.candidateId)
+      .eq("status", "active")
       .not("evidence_ids", "eq", "{}")
       .containedBy("evidence_ids", shared)
       .order("created_at", { ascending: false })
@@ -413,6 +416,7 @@ export class SupabaseProofRepository implements ProofRepository {
         .from("evidence_proofs")
         .select("*", { count: "exact", head: true })
         .eq("candidate_id", params.candidateId)
+        .eq("status", "active")
         .not("evidence_ids", "eq", "{}")
         .containedBy("evidence_ids", shared);
       if (!countResult.error && countResult.count !== null && params.offset >= countResult.count) {
@@ -427,7 +431,7 @@ export class SupabaseProofRepository implements ProofRepository {
     const sharedSet = new Set(shared);
     const filtered = (data as ProofRow[])
       .map(mapProofRowToArtifact)
-      .filter((proof) => proof.evidenceIds.length > 0 && proof.evidenceIds.every((id) => sharedSet.has(id)));
+      .filter((proof) => proof.status === "active" && proof.evidenceIds.length > 0 && proof.evidenceIds.every((id) => sharedSet.has(id)));
 
     return {
       data: filtered,
@@ -476,8 +480,29 @@ export class SupabaseAtomicProofRepository extends SupabaseProofRepository {
     });
 
     if (error) {
-      if (error.code === "23505" || error.message?.includes("IDEMPOTENCY_CONFLICT")) {
+      const msg = error.message ?? "";
+      if (
+        error.code === "23505" &&
+        (msg.includes("IDEMPOTENCY_CONFLICT") || msg.includes("ACTIVE_PROOF_ALREADY_EXISTS"))
+      ) {
         throw new ProofIdempotencyConflictError();
+      }
+      if (error.code === "42501") {
+        if (msg.includes("EVIDENCE_OWNERSHIP_OR_EXISTENCE_FAILED")) {
+          throw new ProofPersistenceError(404, "NOT_FOUND", "One or more requested evidence records were not found");
+        }
+        if (msg.includes("CANDIDATE_OWNERSHIP_REQUIRED")) {
+          throw new ProofPersistenceError(403, "FORBIDDEN", "Candidate ownership is required");
+        }
+      }
+      if (error.code === "22023") {
+        if (msg.includes("EVIDENCE_NOT_VALIDATED")) {
+          throw new ProofPersistenceError(422, "VALIDATION_FAILED", "One or more evidence records have not passed validation");
+        }
+        throw new ProofPersistenceError(400, "INVALID_REQUEST", "Invalid proof persistence input");
+      }
+      if (error.code === "55000" && msg.includes("SIGNING_KEY_NOT_ACTIVE")) {
+        throw new ProofPersistenceError(503, "SIGNING_UNAVAILABLE", "Authorized signing key is unavailable or ineligible for signing");
       }
       throw new Error("Atomic proof persistence failed");
     }

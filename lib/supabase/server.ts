@@ -43,3 +43,26 @@ export function getSupabaseClient(): SupabaseClient<Database> {
   }
   return client;
 }
+
+/**
+ * Creates a user-scoped Supabase client using SUPABASE_ANON_KEY + user Bearer JWT
+ * so PostgreSQL F01 RLS policies are enforced on client-facing SELECT queries.
+ */
+export function createUserScopedSupabaseClient(
+  accessToken: string,
+  env: Record<string, string | undefined> = process.env,
+): SupabaseClient<Database> {
+  const url = env.SUPABASE_URL?.trim();
+  const anonKey = env.SUPABASE_ANON_KEY?.trim();
+  if (!url || !anonKey) {
+    throw new Error("Supabase user-scoped environment variables are missing");
+  }
+  return createClient<Database>(url, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    global: {
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+      },
+    },
+  });
+}

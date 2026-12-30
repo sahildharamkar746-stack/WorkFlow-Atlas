@@ -11,6 +11,11 @@ export const createEvidenceSchema = z.object({
   evidenceReference: z.string().trim().min(1).max(2048),
 }).strict();
 
+export const ingestEvidenceSchema = createEvidenceSchema.extend({
+  id: z.uuid().optional(),
+  validationId: z.uuid().optional(),
+}).strict();
+
 const integerParam = (max: number, fallback: string, min: number) =>
   z.string().regex(/^\d+$/).default(fallback).transform(Number)
     .pipe(z.number().int().min(min).max(max));
@@ -18,6 +23,7 @@ const integerParam = (max: number, fallback: string, min: number) =>
 export const evidenceListQuerySchema = z.object({
   limit: integerParam(100, "50", 1),
   offset: integerParam(Number.MAX_SAFE_INTEGER - 100, "0", 0),
+  disclosureId: z.uuid().optional(),
 });
 
 export const evidenceIdSchema = z.uuid();

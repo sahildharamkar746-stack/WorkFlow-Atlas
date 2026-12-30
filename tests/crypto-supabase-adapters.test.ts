@@ -47,7 +47,7 @@ describe("Supabase auth and cryptographic adapters", () => {
     const spoofRes = await auth.authenticate(
       new Request("http://localhost/api/proofs", { headers: { authorization: "Bearer spoofed-user-meta" } }),
     );
-    expect(spoofRes).toEqual({ ok: true, actor: { userId: CANDIDATE_UUID, role: "candidate", principalId: undefined } });
+    expect(spoofRes).toMatchObject({ ok: false, status: 403, code: "FORBIDDEN" });
 
     const empRes = await auth.authenticate(
       new Request("http://localhost/api/proofs", { headers: { authorization: "Bearer real-employer" } }),

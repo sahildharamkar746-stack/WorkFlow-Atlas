@@ -1,5 +1,5 @@
 import { canonicalizeToUtf8Bytes } from "@/lib/crypto/canonicalize";
-import { computeEvidenceDigest, computeProofArtifactDigest, sha256Hex } from "@/lib/crypto/hash";
+import { computeEvidenceDigest, computeProofArtifactDigest, constantTimeEqualSha256Hex, sha256Hex } from "@/lib/crypto/hash";
 import type { KeyResolver } from "@/lib/crypto/key-resolver";
 import { SigningBoundaryError, type SigningKeyBoundary } from "@/lib/crypto/signing-boundary";
 import {
@@ -10,6 +10,7 @@ import {
 import type { AuditRepository } from "@/lib/audit/repository";
 import {
   ProofIdempotencyConflictError,
+  ProofPersistenceError,
   type EvidenceReadPort,
   type ProofRepository,
 } from "@/lib/proof/repository";
@@ -184,10 +185,13 @@ export class ProofOrchestrationService {
         eventType: "PROOF_ACCESS_DENIED",
         actorId: actor.userId,
         actorRole: actor.role,
-        candidateId: request.candidateId,
         evidenceIds: request.evidenceIds,
         errorCode: "FORBIDDEN",
-        metadata: { operation: "createProof", reason: "role_not_candidate" },
+        metadata: {
+          operation: "createProof",
+          reason: "role_not_candidate",
+          ...(request.candidateId !== undefined ? { unverifiedCandidateId: request.candidateId } : {}),
+        },
       });
       throw new ProofOrchestrationError(403, "FORBIDDEN", "Only candidates may generate proofs for their evidence");
     }
@@ -197,10 +201,13 @@ export class ProofOrchestrationService {
         eventType: "PROOF_ACCESS_DENIED",
         actorId: actor.userId,
         actorRole: actor.role,
-        candidateId: request.candidateId,
         evidenceIds: request.evidenceIds,
         errorCode: "FORBIDDEN",
-        metadata: { operation: "createProof", reason: "candidate_mismatch" },
+        metadata: {
+          operation: "createProof",
+          reason: "candidate_mismatch",
+          unverifiedCandidateId: request.candidateId,
+        },
       });
       throw new ProofOrchestrationError(403, "FORBIDDEN", "Cannot generate proof for another candidate");
     }
@@ -228,32 +235,19 @@ export class ProofOrchestrationService {
       orderedEvents.push(found.event);
     }
 
-    if (unauthorizedIds.length > 0) {
+    if (unauthorizedIds.length > 0 || missingIds.length > 0) {
       await this.safeRecordAudit({
-        eventType: "PROOF_ACCESS_DENIED",
+        eventType: unauthorizedIds.length > 0 ? "PROOF_ACCESS_DENIED" : "PROOF_GENERATION_FAILED",
         actorId: actor.userId,
         actorRole: actor.role,
         candidateId,
         evidenceIds: request.evidenceIds,
-        errorCode: "FORBIDDEN",
-        metadata: { operation: "createProof", reason: "evidence_ownership_failed" },
-      });
-      throw new ProofOrchestrationError(
-        403,
-        "FORBIDDEN",
-        "One or more evidence records are not owned by the authenticated candidate",
-      );
-    }
-
-    if (missingIds.length > 0) {
-      await this.safeRecordAudit({
-        eventType: "PROOF_GENERATION_FAILED",
-        actorId: actor.userId,
-        actorRole: actor.role,
-        candidateId,
-        evidenceIds: request.evidenceIds,
-        errorCode: "NOT_FOUND",
-        metadata: { operation: "createProof", missingCount: missingIds.length },
+        errorCode: unauthorizedIds.length > 0 ? "FORBIDDEN" : "NOT_FOUND",
+        metadata: {
+          operation: "createProof",
+          ...(unauthorizedIds.length > 0 ? { reason: "evidence_ownership_failed" } : {}),
+          ...(missingIds.length > 0 ? { missingCount: missingIds.length } : {}),
+        },
       });
       throw new ProofOrchestrationError(404, "NOT_FOUND", "One or more requested evidence records were not found");
     }
@@ -288,7 +282,7 @@ export class ProofOrchestrationService {
     });
 
     if (existingByIdem) {
-      if (existingByIdem.requestDigest !== requestDigest) {
+      if (!constantTimeEqualSha256Hex(existingByIdem.requestDigest, requestDigest)) {
         await this.safeRecordAudit({
           eventType: "PROOF_GENERATION_FAILED",
           actorId: actor.userId,
@@ -486,6 +480,19 @@ export class ProofOrchestrationService {
         });
         throw new ProofOrchestrationError(409, "CONFLICT", err.message);
       }
+      if (err instanceof ProofPersistenceError) {
+        await this.safeRecordAudit({
+          eventType: "PROOF_GENERATION_FAILED",
+          actorId: actor.userId,
+          actorRole: actor.role,
+          candidateId,
+          keyId: signed.keyId,
+          evidenceIds: request.evidenceIds,
+          evidenceDigest: built.evidenceDigest,
+          errorCode: err.code,
+        });
+        throw new ProofOrchestrationError(err.status, err.code, err.message);
+      }
       throw err;
     }
 
@@ -517,19 +524,31 @@ export class ProofOrchestrationService {
     const { actor, proof, disclosureId, operation } = params;
 
     if (actor.role === "candidate") {
-      if (proof.candidateId !== actor.userId || disclosureId !== undefined) {
+      if (disclosureId !== undefined) {
         await this.safeRecordAudit({
           eventType: "PROOF_ACCESS_DENIED",
           actorId: actor.userId,
           actorRole: actor.role,
           proofId: proof.id,
           candidateId: proof.candidateId,
-          disclosureId,
+          evidenceIds: proof.evidenceIds,
+          errorCode: "FORBIDDEN",
+          metadata: { operation, reason: "candidate_disclosure_id_disallowed", unverifiedDisclosureId: disclosureId },
+        });
+        throw new ProofOrchestrationError(403, "FORBIDDEN", "Candidate access does not accept disclosureId");
+      }
+      if (proof.candidateId !== actor.userId) {
+        await this.safeRecordAudit({
+          eventType: "PROOF_ACCESS_DENIED",
+          actorId: actor.userId,
+          actorRole: actor.role,
+          proofId: proof.id,
+          candidateId: proof.candidateId,
           evidenceIds: proof.evidenceIds,
           errorCode: "FORBIDDEN",
           metadata: { operation },
         });
-        throw new ProofOrchestrationError(403, "FORBIDDEN", "You are not authorized to access this proof");
+        throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
       }
       return;
     }
@@ -549,6 +568,20 @@ export class ProofOrchestrationService {
         throw new ProofOrchestrationError(403, "FORBIDDEN", "An authorized disclosureId is required for employer access");
       }
 
+      if (proof.status !== "active") {
+        await this.safeRecordAudit({
+          eventType: "PROOF_ACCESS_DENIED",
+          actorId: actor.userId,
+          actorRole: actor.role,
+          proofId: proof.id,
+          candidateId: proof.candidateId,
+          evidenceIds: proof.evidenceIds,
+          errorCode: "FORBIDDEN",
+          metadata: { operation, reason: "proof_not_active", proofStatus: proof.status, unverifiedDisclosureId: disclosureId },
+        });
+        throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
+      }
+
       const decision = await this.disclosureAuthorizer.authorizeProofAccess({
         disclosureId,
         employerUserId: actor.userId,
@@ -564,16 +597,11 @@ export class ProofOrchestrationService {
           actorRole: actor.role,
           proofId: proof.id,
           candidateId: proof.candidateId,
-          disclosureId,
           evidenceIds: proof.evidenceIds,
           errorCode: decision.reasonCode ?? "FORBIDDEN",
-          metadata: { operation },
+          metadata: { operation, unverifiedDisclosureId: disclosureId },
         });
-        throw new ProofOrchestrationError(
-          403,
-          "FORBIDDEN",
-          "Employer is not authorized to access unshared or revoked evidence proof",
-        );
+        throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
       }
       return;
     }
@@ -584,12 +612,33 @@ export class ProofOrchestrationService {
       actorRole: actor.role,
       proofId: proof.id,
       candidateId: proof.candidateId,
-      disclosureId,
       evidenceIds: proof.evidenceIds,
       errorCode: "FORBIDDEN",
-      metadata: { operation, reason: "unsupported_role_without_grant" },
+      metadata: {
+        operation,
+        reason: "unsupported_role_without_grant",
+        ...(disclosureId !== undefined ? { unverifiedDisclosureId: disclosureId } : {}),
+      },
     });
     throw new ProofOrchestrationError(403, "FORBIDDEN", "Actor role is not authorized to access this proof");
+  }
+
+  private validateReadCallerPolicy(params: {
+    actor: AuthenticatedActor;
+    disclosureId?: string;
+    operation: string;
+  }): void {
+    const { actor, disclosureId, operation } = params;
+    if (actor.role !== "candidate" && actor.role !== "employer") {
+      throw new ProofOrchestrationError(403, "FORBIDDEN", "Actor role is not authorized to access this proof");
+    }
+    if (actor.role === "candidate" && disclosureId !== undefined) {
+      throw new ProofOrchestrationError(403, "FORBIDDEN", "Candidate access does not accept disclosureId");
+    }
+    if (actor.role === "employer" && !disclosureId) {
+      throw new ProofOrchestrationError(403, "FORBIDDEN", "An authorized disclosureId is required for employer access");
+    }
+    void operation;
   }
 
   async getProof(params: {
@@ -597,6 +646,11 @@ export class ProofOrchestrationService {
     proofId: string;
     disclosureId?: string;
   }): Promise<ProofArtifact> {
+    this.validateReadCallerPolicy({
+      actor: params.actor,
+      disclosureId: params.disclosureId,
+      operation: "getProof",
+    });
     const proof = await this.proofRepository.getById(params.proofId);
     if (!proof) {
       throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
@@ -643,16 +697,11 @@ export class ProofOrchestrationService {
           eventType: "PROOF_ACCESS_DENIED",
           actorId: actor.userId,
           actorRole: actor.role,
-          disclosureId,
           evidenceIds: [],
           errorCode: decision.reasonCode ?? "FORBIDDEN",
-          metadata: { operation: "listProofs" },
+          metadata: { operation: "listProofs", unverifiedDisclosureId: disclosureId },
         });
-        throw new ProofOrchestrationError(
-          403,
-          "FORBIDDEN",
-          "Employer is not authorized to list proofs for this disclosure",
-        );
+        throw new ProofOrchestrationError(404, "NOT_FOUND", "Disclosure not found");
       }
       return this.proofRepository.listForSharedEvidence({
         candidateId: decision.disclosure.candidateId,
@@ -671,6 +720,11 @@ export class ProofOrchestrationService {
     options?: VerifyStoredProofRequest;
   }): Promise<ProofVerificationReport> {
     const { actor, proofId, options } = params;
+    this.validateReadCallerPolicy({
+      actor,
+      disclosureId: options?.disclosureId,
+      operation: "verifyStoredProof",
+    });
     const proof = await this.proofRepository.getById(proofId);
     if (!proof) {
       throw new ProofOrchestrationError(404, "NOT_FOUND", "Proof not found");
@@ -771,6 +825,19 @@ export class ProofOrchestrationService {
   }): Promise<ProofVerificationReport> {
     const { actor, request } = params;
 
+    if (actor.role === "reviewer" && request.disclosureId !== undefined) {
+      await this.safeRecordAudit({
+        eventType: "PROOF_ACCESS_DENIED",
+        actorId: actor.userId,
+        actorRole: actor.role,
+        evidenceIds: request.evidenceIds,
+        errorCode: "FORBIDDEN",
+        metadata: { operation: "verifyStandaloneProof", reason: "reviewer_disclosure_disallowed", unverifiedDisclosureId: request.disclosureId },
+      });
+      throw new ProofOrchestrationError(403, "FORBIDDEN", "Reviewer standalone verification cannot specify disclosureId");
+    }
+
+    let verifiedDisclosureId: string | undefined;
     if (actor.role === "employer" && request.disclosureId !== undefined) {
       const idsForGrant = request.evidenceIds;
       const decision = await this.disclosureAuthorizer.authorizeProofAccess({
@@ -784,13 +851,13 @@ export class ProofOrchestrationService {
           eventType: "PROOF_ACCESS_DENIED",
           actorId: actor.userId,
           actorRole: actor.role,
-          disclosureId: request.disclosureId,
           evidenceIds: idsForGrant,
           errorCode: decision.reasonCode ?? "FORBIDDEN",
-          metadata: { operation: "verifyStandaloneProof" },
+          metadata: { operation: "verifyStandaloneProof", unverifiedDisclosureId: request.disclosureId },
         });
-        throw new ProofOrchestrationError(403, "FORBIDDEN", "Employer disclosure authorization failed");
+        throw new ProofOrchestrationError(404, "NOT_FOUND", "Disclosure not found");
       }
+      verifiedDisclosureId = request.disclosureId;
     }
 
     const cryptoInput = {
@@ -819,7 +886,7 @@ export class ProofOrchestrationService {
       eventType: cryptoResult.verified ? "PROOF_VERIFIED" : "PROOF_VERIFICATION_FAILED",
       actorId: actor.userId,
       actorRole: actor.role,
-      disclosureId: request.disclosureId,
+      disclosureId: verifiedDisclosureId,
       keyId: cryptoResult.keyId ?? request.keyId,
       verificationContext: cryptoResult.verificationContext,
       verificationStatus: cryptoResult.status,

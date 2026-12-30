@@ -6,7 +6,7 @@
 **Authoritative Inputs:**
 - [`docs/member-2-independent-audit.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-independent-audit.md)
 - [`docs/member-2-audit-reconciliation.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-audit-reconciliation.md) (`R-01`–`R-21`)
-- [`docs/member-1-final-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-final-architecture-decisions.md) (`AD-01`–`AD-07` — Architecture Freeze)
+- [`docs/member-1-final-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-final-architecture-decisions.md) (`AD-01`–`AD-07` — Architecture Freeze + Cycle 003 `A2 + I1 + L1` Reconciliation)
 - [`docs/avrl/staging-migration-design.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/avrl/staging-migration-design.md) (Migration 2 DDL & RPC)
 - [`docs/member-1-infrastructure-decision-register.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-infrastructure-decision-register.md) (`M1-REG-01`–`M1-REG-22`, Part D verification checklist)
 
@@ -71,7 +71,7 @@
    - Requires `Idempotency-Key` header matching UUID syntax (`400 INVALID_REQUEST` if missing/malformed).
    - Requires exact media type `application/json` (valid optional parameters such as `; charset=utf-8` permitted) or `multipart/form-data; boundary=...` (`415 UNSUPPORTED_MEDIA_TYPE` for `application/jsonfoo`, `text/plain`, or missing boundary); enforces `64 KiB` JSON / `11 MiB` multipart body limits (`413 PAYLOAD_TOO_LARGE`).
    - Validates `submission.candidateId === actor.userId` (`403 FORBIDDEN` on mismatch).
-   - Computes canonical `request_digest` (`AD-03` locked inputs: `{ route: "POST /api/v1/evidence/validate", validatorVersion, schemaVersion, candidateId, submission, file: { fileName, contentType, sizeBytes, sha256 } | null }`). Calls `create_evidence_validation_atomic` RPC (`UNIQUE (actor_id, source_operation, idempotency_key)`):
+   - Computes canonical `request_digest` (`AD-03` locked inputs: `{ route: "POST /api/v1/evidence/validate", validatorVersion, schemaVersion, candidateId, submission, file: { fileName, contentType, sizeBytes, sha256 } | null }`). Calls `create_evidence_validation_atomic` RPC (candidate-scoped partial unique index `(candidate_id, idempotency_key) WHERE source_operation = 'validate'` under `I1` and `'validate:'`-namespaced lock under `L1`):
      - Match + same `request_digest`: replays persisted result without re-running mutation/insert -> returns HTTP **`200 OK`** with `{ data: EvidenceMetadataValidationResult, idempotentReplay: true }` (including replayed `needs_review` attempts).
      - Match + different `request_digest`: returns `409 CONFLICT`.
      - If `submitted_event_id` references an existing event owned by another candidate or `NULL`, returns `404 NOT_FOUND` (`AD-05`).
@@ -82,7 +82,7 @@
 2. **`GET /api/v1/evidence/validation?id=<uuid>`:**
    - Requires Bearer auth (`401`/`503`) and `app_metadata.role === "candidate"` (`403 FORBIDDEN`).
    - Validates `id` is UUID (`400 INVALID_REQUEST` otherwise).
-   - Queries via user-scoped client (`SUPABASE_ANON_KEY` + user Bearer JWT) so RLS enforces `candidate_id = auth.uid() AND actor_id = auth.uid()`; if missing or owned by another candidate, returns `404 NOT_FOUND` (`AD-05`).
+   - Queries via user-scoped client (`SUPABASE_ANON_KEY` + user Bearer JWT) so RLS enforces `candidate_id = (select auth.uid())` (`F01`/`A2`); if missing or owned by another candidate, returns `404 NOT_FOUND` (`AD-05`).
    - Returns `{ data: EvidenceMetadataValidationResult }` (`200 OK`) matching `POST` (`M2-COR-07`).
 3. **Ingestion & Proof Integration (`AD-01`):**
    - `POST /api/evidence` commits `evidence_events` and an immutable `'ingest'` binding row in `evidence_validation_results` atomically via `ingest_validated_evidence_atomic` (`resolved_evidence_id = v_event_id`, `evidence_events.validation_id = v_val_id`).
@@ -126,14 +126,14 @@ Every check below must be satisfied before `status` can evaluate to `"validated"
 
 ## 5. Idempotency and Concurrency Behavior (`AD-03`)
 
-1. **Header & Key Scope:** Every `POST /api/v1/evidence/validate` requires a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` otherwise), scoped uniquely in the database via `UNIQUE (actor_id, source_operation, idempotency_key)` (with `source_operation = 'validate'`, isolated from `'ingest'` receipts).
+1. **Header & Key Scope (`I1`):** Every `POST /api/v1/evidence/validate` requires a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` otherwise), scoped uniquely per candidate via partial unique index `(candidate_id, idempotency_key) WHERE source_operation = 'validate'` on `public.evidence_validation_results` (duplicate `'ingest'` uniqueness enforcement is removed from `evidence_validation_results` because `public.evidence_events` owns `'ingest'` idempotency exclusively per `I1`).
 2. **Canonical `request_digest` Computation:** Compute `SHA-256` over RFC 8785 canonical JSON (`canonicalizeToUtf8Bytes`) of `{ route: "POST /api/v1/evidence/validate", validatorVersion: VALIDATOR_VERSION, schemaVersion: body.schemaVersion ?? null, candidateId: actor.userId, submission: parsedSubmission, file: uploadedFile ? { fileName, contentType, sizeBytes, sha256: sha256Hex(uploadedFile.bytes) } : null }` (`AD-03`).
-3. **Atomic Duplicate Resolution:**
-   - **RPC locking:** `saveForUser` invokes `public.create_evidence_validation_atomic(...)`, which acquires `pg_advisory_xact_lock(hashtextextended(p_actor_id::text, 0))`, checks `(actor_id, 'validate', idempotency_key)`, compares `request_digest` (`IS DISTINCT FROM` -> `23505`), and inserts atomically on first request.
+3. **Atomic Duplicate Resolution (`L1`):**
+   - **RPC locking:** `saveForUser` invokes `public.create_evidence_validation_atomic(...)`, which acquires domain-namespaced `pg_advisory_xact_lock(hashtextextended('validate:' || p_candidate_id::text, 0))` (`L1`), checks `(candidate_id, 'validate', idempotency_key)`, compares `request_digest` (`IS DISTINCT FROM` -> `23505`), and inserts atomically on first request (enforcing `p_candidate_id = p_actor_id` in MVP per `A2`).
    - **Constant-time verification:** Service compares `existing.request_digest` and `incoming.request_digest` using `constantTimeEqualSha256Hex` (`lib/crypto/hash.ts`).
    - **Match:** Returns `{ data: EvidenceMetadataValidationResult, idempotentReplay: true }` with HTTP **`200 OK`** without inserting or mutating state (applies identically to both `'validated'` and `'needs_review'` replays).
    - **Mismatch:** Throws conflict error -> HTTP `409 CONFLICT` (never mask `23505` or `409` as `503`).
-   - **No silent overwrites:** Two concurrent `POST` requests sharing `(actor_id, idempotency_key)` must result in **at most 1** persisted row (`1` original insert + `1` replay or `409`).
+   - **No silent overwrites:** Two concurrent `POST` requests sharing `(candidate_id, idempotency_key)` must result in **at most 1** persisted row (`1` original insert + `1` replay or `409`).
 
 ---
 
@@ -148,7 +148,7 @@ Every check below must be satisfied before `status` can evaluate to `"validated"
 2. **Submission Candidate Binding:** On `POST /api/v1/evidence/validate`, enforce `submission.candidateId === actor.userId` (`403 FORBIDDEN` if different).
 3. **Non-Enumerating Cross-Tenant Reads (`AD-05`):** On `GET /api/v1/evidence/validation?id=<uuid>`:
    - Enforce `actor.role === "candidate"` (`403 FORBIDDEN` if `"employer"` or missing role).
-   - Execute `GET` with user-scoped PostgREST credentials (`apikey: SUPABASE_ANON_KEY`, `Authorization: Bearer <userJwt>`) so DB RLS enforces `candidate_id = auth.uid() AND actor_id = auth.uid()`.
+   - Execute `GET` with user-scoped PostgREST credentials (`apikey: SUPABASE_ANON_KEY`, `Authorization: Bearer <userJwt>`) so DB RLS enforces `candidate_id = (select auth.uid())` (`F01`/`A2`).
    - Return `404 NOT_FOUND` both when the UUID does not exist **and** when it belongs to another candidate (`AD-05`).
 
 ---
@@ -160,7 +160,7 @@ Member 2's `SupabaseValidationRepository` must align 1:1 with the Member 3-appro
 1. **Exact Columns Mapped:**
    - `id` (`uuid`, DB-generated)
    - `candidate_id` (`uuid`, `NOT NULL`, FK `auth.users(id) ON DELETE RESTRICT`)
-   - `actor_id` (`uuid`, `NOT NULL`, FK `auth.users(id) ON DELETE RESTRICT`, `CHECK (candidate_id = actor_id)`)
+   - `actor_id` (`uuid`, `NOT NULL`, FK `auth.users(id) ON DELETE RESTRICT` — attribution only; no permanent table `CHECK (candidate_id = actor_id)` constraint under `A2`; MVP self-submission enforced in API handlers + `create_evidence_validation_atomic` RPC)
    - `source_operation` (`text`, `'validate' | 'ingest'`)
    - `submitted_event_id` (`text`, trimmed `1..256` if supplied, `NULL` if blank/omitted)
    - `resolved_evidence_id` (`uuid`, nullable FK `public.evidence_events(id) ON DELETE RESTRICT`)
@@ -171,14 +171,14 @@ Member 2's `SupabaseValidationRepository` must align 1:1 with the Member 3-appro
    - `issues` (`jsonb`, `CHECK (jsonb_typeof(issues) = 'array')`, parity with `status`)
    - `payload_digest` (`text`, 64-hex SHA-256 required on `'validated'` rows, nullable on uncanonicalizable `'needs_review'`)
    - `request_digest` (`text`, `NOT NULL`, 64-hex SHA-256)
-   - `idempotency_key` (`uuid`, `NOT NULL`, `UNIQUE (actor_id, source_operation, idempotency_key)`)
+   - `idempotency_key` (`uuid`, `NOT NULL`, partial `UNIQUE (candidate_id, idempotency_key) WHERE source_operation = 'validate'` under `I1` — zero `'ingest'` uniqueness enforcement)
    - `created_at` (`timestamptz`, `NOT NULL DEFAULT now()`)
 2. **Database Security & Immutability Controls:**
    - `ALTER TABLE public.evidence_validation_results ENABLE ROW LEVEL SECURITY;`
    - `REVOKE ALL ON public.evidence_validation_results FROM PUBLIC, anon, authenticated, service_role;`
    - `GRANT SELECT ON public.evidence_validation_results TO authenticated;`
    - `GRANT SELECT, INSERT ON public.evidence_validation_results TO service_role;` (writes performed via `create_evidence_validation_atomic` / `ingest_validated_evidence_atomic` `SECURITY DEFINER` RPCs)
-   - RLS policy `evidence_validation_select_own`: `FOR SELECT TO authenticated USING (candidate_id = (select auth.uid()) AND actor_id = (select auth.uid()))`
+   - RLS policy `evidence_validation_select_own`: `FOR SELECT TO authenticated USING (candidate_id IS NOT NULL AND candidate_id = (select auth.uid()))` (per reconciled `F01`/`A2`, plus restrictive role policy in `f01-rls-remediation-report.md`)
    - `BEFORE UPDATE OR DELETE` immutability trigger (`prevent_immutable_row_mutation()`) raising `42501` unconditionally.
 3. **Round-Trip & Read Validation Parity (`M2-COR-07`):**
    - `saveForUser` stores normalized (`trimmed`, `null`-when-blank) values so `POST` result and subsequent `GET` return identical `submittedEventId` (`undefined` or trimmed string, never `"unknown"`), `evidenceReference`, `payloadDigest`, `status`, `valid`, `issues`, and `createdAt`.
@@ -195,15 +195,16 @@ All tests must run via `npm test` (`vitest run`) without `.ts` import suffixes o
    - Assert exact trimming and `payload_digest` equality with Layer 1 `computeEvidenceDigest(canonicalizeToUtf8Bytes({ evidenceSchemaVersion: 1, events: [normalizeEvidenceEventV1(...)] }))`.
    - Assert single `malformed_file` emission on 0-byte `text/plain` and rejection of `application/jsonfoo` with `415 UNSUPPORTED_MEDIA_TYPE`.
 2. **Idempotency & Concurrency Tests (`tests/validation-route-integration.test.ts`):**
-   - First `POST` inserts row; identical retry with same `Idempotency-Key` + same `request_digest` returns original result without second insert.
-   - Different payload (`request_digest` mismatch) with same `Idempotency-Key` returns `409 CONFLICT`.
-   - Simulated concurrent `23505` duplicate race executes `SELECT` + constant-time compare cleanly (replay or `409`, never `503`).
+   - First `POST` inserts row; identical retry with same `(candidate_id, idempotency_key)` + same `request_digest` returns `200` with stored result without second insert (`I1`, including persisted `needs_review` attempts).
+   - Different payload (`request_digest` mismatch) with same `(candidate_id, idempotency_key)` returns `409 CONFLICT` (`I1`).
+   - Cross-operation parity: sharing `Idempotency-Key = K1` between `'validate'` (`evidence_validation_results`) and `'ingest'` (`evidence_events`) for `CandA` does not collide (`I1`), and `CandB` using `K1` succeeds independently (`candidate_id`-scoped).
+   - Simulated concurrent `23505` duplicate race executes `SELECT` + constant-time compare cleanly (replay or `409`, never `503`), and RPC tests confirm `'validate:' || p_candidate_id` lock isolation from `'ingest:'` / `'proof:'` (`L1`).
 3. **Authorization & Non-Enumeration Security Tests:**
    - Missing/malformed/expired Bearer token -> `401 UNAUTHORIZED`; unconfigured env -> `503 AUTH_UNAVAILABLE`.
    - Missing `app_metadata.role`, unknown role, `"employer"`, `"reviewer"`, `user_metadata.role: "candidate"`, and `app_metadata.roles: ["candidate"]` -> `403 FORBIDDEN`.
    - Non-UUID `user.id` -> `401 UNAUTHORIZED` prior to DB call.
-   - `submission.candidateId !== actor.userId` -> `403 FORBIDDEN`.
-   - `GET /api/v1/evidence/validation?id=<other_candidates_uuid>` -> `404 NOT_FOUND` (identical to absent UUID).
+   - `submission.candidateId !== actor.userId` -> `403 FORBIDDEN`, and `create_evidence_validation_atomic` enforces `p_candidate_id = p_actor_id` -> `42501 CANDIDATE_OWNERSHIP_REQUIRED` (`A2`), while table DDL imposes no permanent `candidate_id = actor_id` `CHECK`.
+   - `GET /api/v1/evidence/validation?id=<other_candidates_uuid>` -> `404 NOT_FOUND` (identical to absent UUID); `CANDIDATE_A` can still read delegated `candidate_id = CANDIDATE_A, actor_id != CANDIDATE_A` fixture rows under `F01`/`A2`.
 4. **Persistence Round-Trip & Corruption Guard Tests:**
    - Valid, whitespace-omitted, and `422` rows produce identical fields on `POST` and `GET`.
    - Corrupted `row.issues` elements (missing `code`, unknown `code`, non-string `message`, non-object element) fail `findForUser` explicitly instead of casting.

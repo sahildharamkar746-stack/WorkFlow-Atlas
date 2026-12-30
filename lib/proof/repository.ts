@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ApiErrorCode } from "@/types/api-error";
 import type { EvidenceEvent } from "@/types/evidence";
 import type { ProofArtifact, ProofArtifactStatus } from "@/types/proof";
 
@@ -6,6 +7,18 @@ export class ProofIdempotencyConflictError extends Error {
   constructor(message = "Idempotency-Key has already been used for a different proof payload") {
     super(message);
     this.name = "ProofIdempotencyConflictError";
+  }
+}
+
+export class ProofPersistenceError extends Error {
+  readonly status: number;
+  readonly code: ApiErrorCode;
+
+  constructor(status: number, code: ApiErrorCode, message: string) {
+    super(message);
+    this.name = "ProofPersistenceError";
+    this.status = status;
+    this.code = code;
   }
 }
 

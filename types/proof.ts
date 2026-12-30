@@ -1,3 +1,4 @@
+import type { ApiErrorCode, ApiErrorIssue, ApiErrorResponse } from "@/types/api-error";
 import type {
   CRYPTO_SCHEMA_VERSION,
   CanonicalizationScheme,
@@ -120,25 +121,11 @@ export interface VerifyProofResponse {
   data: ProofVerificationReport;
 }
 
-export type ProofApiErrorCode =
-  | "INVALID_REQUEST"
-  | "UNAUTHORIZED"
-  | "AUTH_UNAVAILABLE"
-  | "FORBIDDEN"
-  | "NOT_FOUND"
-  | "CONFLICT"
-  | "PAYLOAD_TOO_LARGE"
-  | "SIGNING_UNAVAILABLE"
-  | "SERVICE_UNAVAILABLE"
-  | "INTERNAL_ERROR";
+export type { ApiErrorCode, ApiErrorIssue, ApiErrorResponse };
 
-export interface ProofApiError {
-  error: {
-    code: ProofApiErrorCode;
-    message: string;
-    issues?: { field: string; message: string }[];
-  };
-}
+export type ProofApiErrorCode = ApiErrorCode;
+
+export type ProofApiError = ApiErrorResponse;
 
 /**
  * Projects a ProofArtifact into the legacy ProofRecord contract in types/evidence.ts

@@ -9,11 +9,11 @@ import { createProofHandlers } from "@/lib/proof/handlers";
 import { ProofOrchestrationService } from "@/lib/proof/orchestrator";
 import {
   AuthoritativeKeyResolver,
+  SupabaseAtomicProofRepository,
   SupabaseAuditRepository,
   SupabaseDisclosureRepository,
   SupabaseEvidenceReadAdapter,
   SupabaseKeyResolver,
-  SupabaseProofRepository,
 } from "@/lib/supabase/crypto-adapters";
 
 function createFailClosedKeyResolver(message: string): KeyResolver {
@@ -117,7 +117,7 @@ export function createRuntimeProofHandlers(
 
   const authenticator = createEnvAuthenticator(env);
   const signingBoundary = createEnvSigningBoundary({ keyResolver, env });
-  const proofRepository = new SupabaseProofRepository(client);
+  const proofRepository = new SupabaseAtomicProofRepository(client);
   const evidenceReader = new SupabaseEvidenceReadAdapter(client);
   const auditRepository = new SupabaseAuditRepository(client);
   const disclosureAuthorizer = createDisclosureAuthorizationService(

@@ -14,8 +14,8 @@ export type AuthResult =
     }
   | {
       ok: false;
-      status: 401 | 503;
-      code: "UNAUTHORIZED" | "AUTH_UNAVAILABLE";
+      status: 401 | 403 | 503;
+      code: "UNAUTHORIZED" | "FORBIDDEN" | "AUTH_UNAVAILABLE";
       message: string;
     };
 

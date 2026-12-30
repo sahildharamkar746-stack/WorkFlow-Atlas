@@ -1,13 +1,13 @@
 # WorkFlow-Atlas — Final Architecture Decisions (`AD-01` – `AD-07`)
 
-**Status:** **`FINALIZED (ARCHITECTURE FREEZE)`** — Cycle 002  
+**Status:** **`FINALIZED (ARCHITECTURE FREEZE)`** — Cycle 002 *(Reconciled in Cycle 003 for `A2 + I1 + L1`)*  
 **Authority:** Member 1 (Technical Lead, Chief Architect & Final Acceptance Authority)  
 **Supersedes Open Technical Details In:** [`docs/provisional-architecture-decisions.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/provisional-architecture-decisions.md)  
-**Reconciles:** [`docs/member-1-infrastructure-decision-register.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-infrastructure-decision-register.md), [`docs/member-2-corrective-implementation-specification.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-corrective-implementation-specification.md), [`docs/crypto-integration-contract.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/crypto-integration-contract.md), [`docs/evidence-api-security-remediation-plan.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/evidence-api-security-remediation-plan.md), `c1da04b:docs/database-schema-review.md`, `11fd7b9`, `ccd1fc6`, and the frozen Layer 1 cryptographic baseline (`85c19c4bfd3eae0b2a8e3e49763dde4e18485637`).
+**Reconciles:** [`docs/member-1-infrastructure-decision-register.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-1-infrastructure-decision-register.md), [`docs/member-2-corrective-implementation-specification.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/member-2-corrective-implementation-specification.md), [`docs/crypto-integration-contract.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/crypto-integration-contract.md), [`docs/evidence-api-security-remediation-plan.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/evidence-api-security-remediation-plan.md), [`docs/avrl/f01-rls-remediation-report.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/avrl/f01-rls-remediation-report.md), [`docs/avrl/staging-migration-design.md`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/docs/avrl/staging-migration-design.md), `c1da04b:docs/database-schema-review.md`, `11fd7b9`, `ccd1fc6`, and the frozen Layer 1 cryptographic baseline (`85c19c4bfd3eae0b2a8e3e49763dde4e18485637`).
 
-> **Freeze Guardrails:**
-> - All open technical details across `AD-01`–`AD-07` are now locked below.
-> - **Implementation has NOT begun in Cycle 002:** Frozen Layer 1 (`85c19c4`) remains untouched, Member 2 remains `PAUSED`, Member 3 remains `READ-ONLY`, and Member 4 remains on `HOLD` pending explicit wave authorization and staging verification.
+> **Freeze & Reconciliation Guardrails:**
+> - All open technical details across `AD-01`–`AD-07` are locked below, including Member 1's Cycle 003 binding approvals **`A2`** (`candidate_id` authoritative ownership vs `actor_id` attribution; no permanent `actor_id = candidate_id` table constraints; MVP self-submission enforced in trusted API handlers + `F07` `SECURITY DEFINER` RPCs), **`I1`** (`public.evidence_events` sole uniqueness enforcer for `'ingest'` on `(candidate_id, idempotency_key)`; `public.evidence_validation_results` owns candidate-scoped `'validate'` uniqueness with duplicate `'ingest'` uniqueness removed), and **`L1`** (`validate:`, `ingest:`, and `proof:` namespaced advisory locks).
+> - **Implementation remains unauthorized without explicit wave approval:** Frozen Layer 1 (`85c19c4`) remains untouched, Member 2 remains `PAUSED`, Member 3 remains `READ-ONLY`, and Member 4 remains on `HOLD` pending explicit wave authorization and staging verification.
 
 ---
 
@@ -36,19 +36,19 @@
 - `POST /api/proofs`: Enforces `AD-01` validation binding in orchestrator + atomic RPC before signing and persisting `ProofArtifact`.
 
 ### 3. Exact Schema Implications
-- `public.evidence_events` (Migrations 1 + 2): `candidate_id uuid`, `actor_id uuid`, `payload_digest text`, `validation_id uuid` (deferred FK), `idempotency_key uuid`, `inserted_at timestamptz`, `CHECK` forcing `candidate_id IS NOT NULL => actor_id = candidate_id AND validation_id IS NOT NULL AND payload_digest ~ '^[0-9a-f]{64}$'`, and `UNIQUE (candidate_id, idempotency_key) WHERE idempotency_key IS NOT NULL`. Direct `INSERT`/`UPDATE`/`DELETE` grants are revoked from `PUBLIC`, `anon`, and `authenticated`; `SELECT` uses RLS via user-scoped JWT clients while validated writes go exclusively through `public.ingest_validated_evidence_atomic(...)`.
-- `public.evidence_validation_results` (Migration 2): `resolved_evidence_id uuid REFERENCES public.evidence_events(id) ON DELETE RESTRICT`, `source_operation text CHECK (source_operation IN ('validate', 'ingest'))`, `payload_digest text`.
+- `public.evidence_events` (Migrations 1 + 2 / `F04` + `F07` Part 1): `candidate_id uuid` (authoritative ownership -> `auth.users(id) ON DELETE RESTRICT`), `actor_id uuid` (authenticated attribution -> `auth.users(id) ON DELETE RESTRICT`), `inserted_at timestamptz NOT NULL DEFAULT now()`, `payload_digest text`, `idempotency_key uuid`, `request_digest text`, and `validation_id uuid` (deferred FK added in Migration 2). Isolated `F04` enforces paired nullable ownership parity `((candidate_id IS NULL AND actor_id IS NULL) OR (candidate_id IS NOT NULL AND actor_id IS NOT NULL))`, unowned-row cleanliness (`candidate_id IS NOT NULL OR (actor_id IS NULL AND payload_digest IS NULL AND idempotency_key IS NULL AND request_digest IS NULL)`), and paired idempotency/request digests (`(idempotency_key IS NULL) = (request_digest IS NULL)`). Migration 2 adds `CHECK (candidate_id IS NULL OR (validation_id IS NOT NULL AND actor_id IS NOT NULL AND payload_digest ~ '^[0-9a-f]{64}$'))`. **No permanent table `CHECK (actor_id = candidate_id)` constraint is imposed (`A2`).** Partial `UNIQUE (candidate_id, idempotency_key) WHERE candidate_id IS NOT NULL AND idempotency_key IS NOT NULL` is the sole uniqueness enforcer for `'ingest'` idempotency (`I1`). Direct `INSERT`/`UPDATE`/`DELETE` grants are revoked from `PUBLIC`, `anon`, and `authenticated`; `SELECT` uses RLS (`candidate_id = (select auth.uid())`) via user-scoped JWT clients while validated writes go exclusively through `public.ingest_validated_evidence_atomic(...)`.
+- `public.evidence_validation_results` (Migration 2): `resolved_evidence_id uuid REFERENCES public.evidence_events(id) ON DELETE RESTRICT`, `source_operation text CHECK (source_operation IN ('validate', 'ingest'))`, `payload_digest text`, without permanent `CHECK (candidate_id = actor_id)` (`A2`).
 
 ### 4. Error Behavior
 - Uncanonicalizable / invalid ingestion payload: `400 INVALID_REQUEST` (malformed JSON / wrong root / missing required `CreateEvidenceRequest` fields) or `422 VALIDATION_FAILED` (`{ error: { code: "VALIDATION_FAILED", message, issues }, data? }`).
 - Missing/invalid/mismatched `validationId` or unvalidated event during proof generation: `404 NOT_FOUND` if foreign `validationId`/`evidenceId` (`AD-05`), `422 VALIDATION_FAILED` / `400 INVALID_REQUEST` if owned event lacks valid `payload_digest` binding.
 
 ### 5. Idempotency Behavior
-- `POST /api/evidence` shares `(candidate_id, idempotency_key)` uniqueness on `public.evidence_events` + `public.ingest_validated_evidence_atomic` using canonical `request_digest = sha256Hex(canonicalizeToUtf8Bytes({ route: "POST /api/evidence", schemaVersion: 1, candidateId, payload: { persona, eventType, title, description, timestamp, durationMinutes, source, evidenceReference }, suppliedEventId: body.id ?? null, preflightValidationId: body.validationId ?? null }))`. Excluding any server-minted random `id` ensures deterministic retries with the same `Idempotency-Key` yield an identical `request_digest` (`200` replay, `409 CONFLICT` on mismatch); any collision on supplied `id` belonging to another candidate or `NULL` returns `404 NOT_FOUND` (`AD-05`), while a same-candidate PK collision with a new `Idempotency-Key` returns `409 CONFLICT`.
-- `POST /api/v1/evidence/validate` scopes `(actor_id, idempotency_key)` under `source_operation = 'validate'` (zero key-collision with `'ingest'`).
+- `POST /api/evidence` enforces `'ingest'` idempotency exclusively through `(candidate_id, idempotency_key)` on `public.evidence_events` (`evidence_events_candidate_idempotency_uidx`, sole ingest uniqueness enforcer per `I1`) + `public.ingest_validated_evidence_atomic` under domain-namespaced advisory lock `pg_advisory_xact_lock(hashtextextended('ingest:' || p_candidate_id::text, 0))` (`L1`), using canonical `request_digest = sha256Hex(canonicalizeToUtf8Bytes({ route: "POST /api/evidence", schemaVersion: 1, candidateId, payload: { persona, eventType, title, description, timestamp, durationMinutes, source, evidenceReference }, suppliedEventId: body.id ?? null, preflightValidationId: body.validationId ?? null }))`. Excluding any server-minted random `id` ensures deterministic retries with the same `Idempotency-Key` yield an identical `request_digest` (`200` replay, `409 CONFLICT` on mismatch); any collision on supplied `id` belonging to another candidate or `NULL` returns `404 NOT_FOUND` (`AD-05`), while a same-candidate PK collision with a new `Idempotency-Key` returns `409 CONFLICT`. `'ingest'` receipt rows in `public.evidence_validation_results` retain `idempotency_key` and `request_digest` as immutable audit provenance with zero duplicate ingest uniqueness constraint (`I1`).
+- `POST /api/v1/evidence/validate` scopes `(candidate_id, idempotency_key)` strictly under partial unique index `WHERE source_operation = 'validate'` on `public.evidence_validation_results` (`I1`) and namespaced lock `'validate:' || p_candidate_id::text` (`L1`), eliminating key collisions with `'ingest'` and cross-actor crashes.
 
 ### 6. Authorization Behavior
-- Only `actor.role === "candidate"` (`AD-04`) may validate or ingest evidence (`candidate_id = actor_id = actor.userId`).
+- In MVP (`A2`), only `actor.role === "candidate"` (`AD-04`) is authorized to validate or ingest evidence, and candidate self-submission (`candidate_id = actor_id = actor.userId`) is enforced in **both trusted API handlers AND `F07` `SECURITY DEFINER` RPCs** (`42501 CANDIDATE_OWNERSHIP_REQUIRED` on `NULL` or `p_candidate_id <> p_actor_id`), never as a permanent table `CHECK (actor_id = candidate_id)` constraint. Future delegation requires an explicit authorization-policy change across handlers, RPC policy guards, and audit/digest contracts.
 - `candidate_id IS NULL` legacy rows can never be validated into ownership, read, disclosed, or signed.
 
 ### 7. Test Requirements
@@ -73,8 +73,8 @@
 ### 1. Final Contract
 1. Table `public.evidence_validation_results` permanently standardizes on:
    - `id uuid PRIMARY KEY DEFAULT gen_random_uuid()`
-   - `candidate_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT`
-   - `actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT` (`CHECK (candidate_id = actor_id)`)
+   - `candidate_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT` *(authoritative evidence/validation ownership — `A2`)*
+   - `actor_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT` *(authenticated actor attribution only; no permanent table `CHECK (candidate_id = actor_id)` constraint — `A2`)*
    - `source_operation text NOT NULL CHECK (source_operation IN ('validate', 'ingest')) DEFAULT 'validate'`
    - `submitted_event_id text` (`CHECK (submitted_event_id IS NULL OR (char_length(submitted_event_id) BETWEEN 1 AND 256 AND submitted_event_id = btrim(submitted_event_id)))`) — never `"unknown"`
    - `resolved_evidence_id uuid REFERENCES public.evidence_events(id) ON DELETE RESTRICT` (nullable on standalone pre-flight `validate`; populated for `'ingest'` or revalidation of an owned existing event)
@@ -99,18 +99,18 @@
 - API never substitutes `"unknown"` for absent/blank `submittedEventId` (`submittedEventId?: string`).
 
 ### 3. Exact Schema Implications
-- `UNIQUE (actor_id, source_operation, idempotency_key)` prevents idempotency collisions between `POST /api/v1/evidence/validate` and `POST /api/evidence`.
-- `REVOKE ALL ON public.evidence_validation_results FROM PUBLIC, anon, authenticated, service_role;`, `GRANT SELECT ON ... TO authenticated;`, `GRANT SELECT, INSERT ON ... TO service_role;` (writes via `SECURITY DEFINER` RPCs owned by server), RLS `SELECT` policy `candidate_id = (select auth.uid()) AND actor_id = (select auth.uid())`, and `BEFORE UPDATE OR DELETE` trigger raising `42501`.
+- Partial unique index `evidence_validation_candidate_validate_idempotency_uidx`: `UNIQUE (candidate_id, idempotency_key) WHERE source_operation = 'validate'` owns validation idempotency on `public.evidence_validation_results`, removing duplicate `'ingest'` uniqueness enforcement (`public.evidence_events` owns `'ingest'` idempotency exclusively per `I1`).
+- `REVOKE ALL ON public.evidence_validation_results FROM PUBLIC, anon, authenticated, service_role;`, `GRANT SELECT ON ... TO authenticated;`, `GRANT SELECT, INSERT ON ... TO service_role;` (writes via `SECURITY DEFINER` RPCs owned by server), RLS `SELECT` policy `candidate_id = (select auth.uid())` (`candidate_id` authoritative per `A2`/`F01`), and `BEFORE UPDATE OR DELETE` trigger raising `42501`.
 
 ### 4. Error Behavior
 - Database constraint violations (`23514` CHECK, `22P02`) map cleanly (input errors caught before DB return `422 VALIDATION_FAILED` or `400 INVALID_REQUEST`; corrupted DB reads return `500 INTERNAL_ERROR`).
 - Missing or cross-candidate `GET` IDs return `404 NOT_FOUND` (`AD-05`).
 
 ### 5. Idempotency Behavior
-- Enforced per `(actor_id, source_operation, idempotency_key)` + constant-time `request_digest` check (`AD-03`).
+- Enforced for `'validate'` per `(candidate_id, idempotency_key)` (`WHERE source_operation = 'validate'`) + constant-time `request_digest` check (`AD-03`, `I1`) under `'validate:'`-namespaced advisory lock (`L1`); `'ingest'` receipts preserve `idempotency_key` and `request_digest` as immutable audit context without duplicating uniqueness enforcement on `public.evidence_validation_results`.
 
 ### 6. Authorization Behavior
-- Candidate-only `SELECT` via RLS (`candidate_id = (select auth.uid()) AND actor_id = (select auth.uid())`) using user-scoped client (`SUPABASE_ANON_KEY` + user JWT). Server RPCs reject `p_candidate_id <> p_actor_id` or `NULL` with `42501`.
+- Candidate-only `SELECT` via RLS (`candidate_id = (select auth.uid())` per `A2`/`F01`) using user-scoped client (`SUPABASE_ANON_KEY` + user JWT). Under MVP rule `A2`, trusted API handlers and `SECURITY DEFINER` RPCs reject `p_candidate_id <> p_actor_id` or `NULL` with `42501` while table schemas impose no permanent `actor_id = candidate_id` constraint. Future delegation requires an explicit authorization-policy change.
 
 ### 7. Test Requirements
 - Round-trip `POST` vs `GET` parity tests across `'validated'`, `'needs_review'`, whitespace-omitted fields (`submittedEventId` / `evidenceReference` undefined), and `payloadDigest` null vs 64-hex.
@@ -129,29 +129,29 @@
 ## `AD-03` — Idempotent Retry Replay and HTTP `409` Conflict on Key Reuse
 
 ### 1. Final Contract
-1. Both `POST /api/evidence` (ingestion), `POST /api/v1/evidence/validate`, and `POST /api/proofs` require a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` if absent/invalid).
-2. **Locked Replay Status Code:** Identical `(actor_id, idempotency_key)` + constant-time matching `request_digest` returns **HTTP `200 OK`** with `{ data: <stored resource>, idempotentReplay: true }` across **all three endpoints** — including replay of an earlier persisted `needs_review` validation result (`data.valid === false`, `data.status === "needs_review"`, `idempotentReplay === true`).
+1. All three write endpoints — `POST /api/evidence` (ingestion), `POST /api/v1/evidence/validate` (validation), and `POST /api/proofs` (proof signing) — require a valid UUID `Idempotency-Key` header (`400 INVALID_REQUEST` if absent/invalid), scoped per **`candidate_id`** (`I1` / `AD-03` §6).
+2. **Locked Replay Status Code:** Identical `(candidate_id, idempotency_key)` + constant-time matching `request_digest` returns **HTTP `200 OK`** with `{ data: <stored resource>, idempotentReplay: true }` across **all three endpoints** — including replay of an earlier persisted `needs_review` validation result (`data.valid === false`, `data.status === "needs_review"`, `idempotentReplay === true`).
 3. **Locked Canonical `request_digest` for Validation (`POST /api/v1/evidence/validate`):**
    `sha256Hex(canonicalizeToUtf8Bytes({ route: "POST /api/v1/evidence/validate", validatorVersion: VALIDATOR_VERSION, schemaVersion: body.schemaVersion ?? null, candidateId: actor.userId, submission: parsedSubmission, file: uploadedFile ? { fileName: uploadedFile.fileName, contentType: mimeBase(uploadedFile.contentType), sizeBytes: uploadedFile.bytes.byteLength, sha256: sha256Hex(uploadedFile.bytes) } : null }))`.
    Including `sha256(uploadedFile.bytes)` catches differing uploaded bytes under the same `Idempotency-Key` without persisting file contents (`AD-06`), and including `validatorVersion` prevents replaying obsolete validation rules after a validator upgrade (`409 CONFLICT`).
 4. **Locked Proof Digest-Reuse Key Alias Tracking (`M1-REG-08`):**
    - Table `public.evidence_proof_idempotency_aliases (candidate_id uuid, idempotency_key uuid, request_digest text, proof_id uuid REFERENCES public.evidence_proofs(id) ON DELETE RESTRICT, PRIMARY KEY (candidate_id, idempotency_key))`.
-   - Inside `create_evidence_proof_atomic`: under `pg_advisory_xact_lock(hashtextextended(p_candidate_id::text, 0))`, lookup checks **both** `evidence_proofs (candidate_id, idempotency_key)` and `evidence_proof_idempotency_aliases (candidate_id, idempotency_key)`. When `p_reuse_active_by_digest = true` returns an existing active proof for a new key, it inserts `(p_candidate_id, p_idempotency_key, p_request_digest, v_existing.id)` into `evidence_proof_idempotency_aliases` (strictly append-only) so any later request using that second key with a different payload reliably raises `23505` / `409 CONFLICT`.
-5. **Locked Validation Concurrency Pattern:** Use `public.create_evidence_validation_atomic(...)` RPC with `pg_advisory_xact_lock(hashtextextended(p_actor_id::text, 0))` (same atomic pattern as proofs, eliminating concurrent `23505` insert races cleanly).
+   - Inside `create_evidence_proof_atomic`: under namespaced `pg_advisory_xact_lock(hashtextextended('proof:' || p_candidate_id::text, 0))` (`L1`), lookup checks **both** `evidence_proofs (candidate_id, idempotency_key)` and `evidence_proof_idempotency_aliases (candidate_id, idempotency_key)`. When `p_reuse_active_by_digest = true` returns an existing active proof for a new key, it inserts `(p_candidate_id, p_idempotency_key, p_request_digest, v_existing.id)` into `evidence_proof_idempotency_aliases` (strictly append-only) so any later request using that second key with a different payload reliably raises `23505` / `409 CONFLICT`.
+5. **Locked Validation & Ingestion Concurrency & Lock Namespacing (`L1`):** Both `public.create_evidence_validation_atomic(...)` and `public.ingest_validated_evidence_atomic(...)` use domain-namespaced advisory locks keyed by `candidate_id` (`pg_advisory_xact_lock(hashtextextended('validate:' || p_candidate_id::text, 0))` and `pg_advisory_xact_lock(hashtextextended('ingest:' || p_candidate_id::text, 0))`), eliminating concurrent `23505` insert races cleanly without cross-blocking validation, ingestion, and proof generation.
 
 ### 2. Exact API Behavior
 - Missing / non-UUID `Idempotency-Key`: `400 INVALID_REQUEST`.
 - First valid request: `201` (or `422 VALIDATION_FAILED` on new `needs_review` validation).
-- Exact retry (same user, same key, constant-time equal `request_digest`): `200` with `{ data, idempotentReplay: true }`, zero new row inserts.
+- Exact retry (same candidate scope, same key, constant-time equal `request_digest`): `200` with `{ data, idempotentReplay: true }`, zero new row inserts.
 - Key reuse with different `request_digest`: `409 CONFLICT` (never masked as `503`).
 
 ### 3. Exact Schema Implications
-- `public.evidence_validation_results`: `request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$')`, `UNIQUE (actor_id, source_operation, idempotency_key)`, RPC `create_evidence_validation_atomic`.
-- `public.evidence_events`: `idempotency_key uuid`, `request_digest text`, partial `UNIQUE (candidate_id, idempotency_key) WHERE idempotency_key IS NOT NULL`.
+- `public.evidence_validation_results`: `request_digest text NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$')`, partial unique index `(candidate_id, idempotency_key) WHERE source_operation = 'validate'` (duplicate `'ingest'` uniqueness enforcement removed per `I1`), RPC `create_evidence_validation_atomic` (`'validate:' || p_candidate_id` lock per `L1`).
+- `public.evidence_events`: **sole uniqueness enforcer for `'ingest'` idempotency (`I1`)** via `idempotency_key uuid`, `request_digest text`, paired CHECK `((idempotency_key IS NULL) = (request_digest IS NULL))`, and partial `UNIQUE (candidate_id, idempotency_key) WHERE candidate_id IS NOT NULL AND idempotency_key IS NOT NULL`; RPC `ingest_validated_evidence_atomic` (`'ingest:' || p_candidate_id` lock per `L1`).
 - `public.evidence_proof_idempotency_aliases`: `PRIMARY KEY (candidate_id, idempotency_key)`, RLS enabled, `REVOKE ALL FROM PUBLIC, anon, authenticated`.
 
 ### 4. Error Behavior
-- Constant-time comparison (`constantTimeEqualSha256Hex`) always runs in TypeScript and/or exact equality inside advisory-locked PostgreSQL transaction.
+- Constant-time comparison (`constantTimeEqualSha256Hex`) always runs in TypeScript alongside exact `IS DISTINCT FROM` equality inside domain-namespaced advisory-locked PostgreSQL transactions (`L1`).
 - Distinct PostgreSQL RPC error mapping (never masked into generic `503`):
   - `23505` (`IDEMPOTENCY_CONFLICT` / same-candidate `EVENT_ID_CONFLICT`) -> `409 CONFLICT`.
   - `42501` (`EVIDENCE_OWNERSHIP_OR_EXISTENCE_FAILED` / `PREFLIGHT_VALIDATION_NOT_FOUND`) -> `404 NOT_FOUND` (`AD-05`), or `403 FORBIDDEN` on `CANDIDATE_OWNERSHIP_REQUIRED`.
@@ -162,7 +162,7 @@
 - Strict `1` row created per distinct valid submission; secondary digest-deduplicated proof keys recorded atomically in `evidence_proof_idempotency_aliases`.
 
 ### 6. Authorization Behavior
-- Idempotency keys are tenant-isolated (`candidate_id` / `actor_id` derived from verified JWT). Candidate B using the same UUID `Idempotency-Key` as Candidate A creates Candidate B's own independent resource and never leaks Candidate A's record.
+- Idempotency keys are tenant-isolated by authoritative **`candidate_id`** (`I1`; in MVP handlers + RPCs `p_candidate_id = p_actor_id` derived from verified JWT under `A2`). Candidate B using the same UUID `Idempotency-Key` as Candidate A creates Candidate B's own independent resource and never leaks or collides with Candidate A's record.
 
 ### 7. Test Requirements
 - Dual-key conflict test (`k1` creates active proof -> `k2` reuses by digest `200` -> `k2` reused with modified payload MUST return `409`).

@@ -7,7 +7,7 @@ import { StaticKeyResolver } from "@/lib/crypto/key-registry";
 import { createIsolatedEd25519SigningBoundary } from "@/lib/crypto/signing-boundary";
 import { createDenyAllDisclosureAuthorization } from "@/lib/disclosure/authorization";
 import { ProofOrchestrationService } from "@/lib/proof/orchestrator";
-import { ProofIdempotencyConflictError, type CreateProofArtifactInput } from "@/lib/proof/repository";
+import { ProofIdempotencyConflictError, ProofPersistenceError, type CreateProofArtifactInput } from "@/lib/proof/repository";
 import { SupabaseAtomicProofRepository } from "@/lib/supabase/crypto-adapters";
 import type { EvidenceEvent } from "@/types/evidence";
 
@@ -101,7 +101,7 @@ describe("Atomic proof persistence RPC adapter and proposed SQL migration", () =
     expect(replayed.artifact.id).toBe(PROOF_ID);
   });
 
-  it("maps IDEMPOTENCY_CONFLICT (23505) and propagates transaction rollback failures cleanly", async () => {
+  it("maps RPC SQLSTATEs (23505/42501/22023/55000) cleanly without masking errors", async () => {
     const rpcMock = vi.fn()
       .mockResolvedValueOnce({
         data: null,
@@ -110,6 +110,18 @@ describe("Atomic proof persistence RPC adapter and proposed SQL migration", () =
       .mockResolvedValueOnce({
         data: null,
         error: { code: "42501", message: "EVIDENCE_OWNERSHIP_OR_EXISTENCE_FAILED" },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { code: "22023", message: "EVIDENCE_NOT_VALIDATED" },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { code: "55000", message: "SIGNING_KEY_NOT_ACTIVE" },
+      })
+      .mockResolvedValueOnce({
+        data: null,
+        error: { code: "23505", message: "unrelated_unique_violation" },
       })
       .mockResolvedValueOnce({
         data: [{ id: PROOF_ID }], // missing idempotent_replay flag
@@ -121,6 +133,22 @@ describe("Atomic proof persistence RPC adapter and proposed SQL migration", () =
     await expect(repo.createProof(sampleCreateInput())).rejects.toBeInstanceOf(
       ProofIdempotencyConflictError,
     );
+    await expect(repo.createProof(sampleCreateInput())).rejects.toMatchObject({
+      name: "ProofPersistenceError",
+      status: 404,
+      code: "NOT_FOUND",
+    });
+    await expect(repo.createProof(sampleCreateInput())).rejects.toMatchObject({
+      name: "ProofPersistenceError",
+      status: 422,
+      code: "VALIDATION_FAILED",
+    });
+    await expect(repo.createProof(sampleCreateInput())).rejects.toMatchObject({
+      name: "ProofPersistenceError",
+      status: 503,
+      code: "SIGNING_UNAVAILABLE",
+    });
+    // Unrelated 23505 must fail closed without spoofing ProofIdempotencyConflictError
     await expect(repo.createProof(sampleCreateInput())).rejects.toThrow("Atomic proof persistence failed");
     await expect(repo.createProof(sampleCreateInput())).rejects.toThrow(
       "Atomic proof persistence omitted idempotency status",

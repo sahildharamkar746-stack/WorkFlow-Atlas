@@ -10,12 +10,12 @@ const supabaseUserResponseSchema = z.object({
   app_metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
-function resolveServerRole(appMetadata: Record<string, unknown> | undefined): ActorRole {
+function resolveServerRole(appMetadata: Record<string, unknown> | undefined): ActorRole | null {
   const rawRole = appMetadata?.role;
   if (rawRole === "employer" || rawRole === "reviewer" || rawRole === "candidate") {
     return rawRole;
   }
-  return "candidate";
+  return null;
 }
 
 function resolvePrincipalId(appMetadata: Record<string, unknown> | undefined): string | undefined {
@@ -100,11 +100,21 @@ export class SupabaseBearerAuthenticator implements RequestAuthenticator {
       };
     }
 
+    const role = resolveServerRole(parsed.data.app_metadata);
+    if (!role) {
+      return {
+        ok: false,
+        status: 403,
+        code: "FORBIDDEN",
+        message: "Authenticated account does not have a valid server-assigned role.",
+      };
+    }
+
     return {
       ok: true,
       actor: {
         userId: parsed.data.id,
-        role: resolveServerRole(parsed.data.app_metadata),
+        role,
         principalId: resolvePrincipalId(parsed.data.app_metadata),
       },
     };

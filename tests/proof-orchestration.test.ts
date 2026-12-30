@@ -369,14 +369,14 @@ describe("Proof generation, verification, trust boundary, and audit orchestratio
       request: { evidenceIds: [EVT_1.id, EVT_2.id] },
     });
 
-    // Candidate cannot sign unowned legacy evidence or another candidate's evidence
+    // Candidate cannot sign unowned legacy evidence or another candidate's evidence (AD-05 non-enumerating 404)
     await expect(
       h.orchestrator.createProof({
         actor: h.candidateA,
         idempotencyKey: "ffffffff-ffff-4fff-8fff-ffffffffffff",
         request: { evidenceIds: [EVT_UNOWNED.id] },
       }),
-    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
 
     await expect(
       h.orchestrator.createProof({
@@ -384,22 +384,34 @@ describe("Proof generation, verification, trust boundary, and audit orchestratio
         idempotencyKey: "12121212-1212-4121-8121-121212121212",
         request: { evidenceIds: [EVT_1.id] },
       }),
-    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
 
-    // Cross-candidate & ungranted reviewer cannot read or verify
+    // Cross-candidate returns 404 (AD-05), ungranted reviewer returns 403 (AD-04) without existence leak
     await expect(
       h.orchestrator.verifyStoredProof({ actor: h.candidateB, proofId: created.artifact.id }),
-    ).rejects.toBeInstanceOf(ProofOrchestrationError);
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
     await expect(
       h.orchestrator.verifyStoredProof({ actor: h.reviewer1, proofId: created.artifact.id }),
     ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    await expect(
+      h.orchestrator.verifyStoredProof({
+        actor: h.reviewer1,
+        proofId: "99999999-9999-4999-8999-999999999999",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
 
-    // Employer without disclosure -> denied
+    // Employer without disclosure -> 403 FORBIDDEN (caller policy rejection without existence leak)
     await expect(
       h.orchestrator.verifyStoredProof({ actor: h.employer1, proofId: created.artifact.id }),
     ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    await expect(
+      h.orchestrator.verifyStoredProof({
+        actor: h.employer1,
+        proofId: "99999999-9999-4999-8999-999999999999",
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
 
-    // Partial disclosure covering ONLY EVT_1 -> MUST deny proof covering [EVT_1, EVT_2]
+    // Partial disclosure covering ONLY EVT_1 -> MUST deny proof covering [EVT_1, EVT_2] with 404 (AD-05)
     const partialDisclosureId = "99999999-9999-4999-8999-999999999991";
     h.disclosures.set(partialDisclosureId, {
       id: partialDisclosureId,
@@ -418,7 +430,7 @@ describe("Proof generation, verification, trust boundary, and audit orchestratio
         proofId: created.artifact.id,
         options: { disclosureId: partialDisclosureId },
       }),
-    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
 
     const empListPartial = await h.orchestrator.listProofs({
       actor: h.employer1,
@@ -463,9 +475,9 @@ describe("Proof generation, verification, trust boundary, and audit orchestratio
         proofId: created.artifact.id,
         options: { disclosureId: fullDisclosureId },
       }),
-    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
 
-    // Expired disclosure denies access
+    // Expired disclosure denies access with 404 (AD-05)
     h.setClock("2026-12-30T00:00:00.000Z");
     await expect(
       h.orchestrator.verifyStoredProof({
@@ -473,7 +485,7 @@ describe("Proof generation, verification, trust boundary, and audit orchestratio
         proofId: created.artifact.id,
         options: { disclosureId: fullDisclosureId },
       }),
-    ).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    ).rejects.toMatchObject({ status: 404, code: "NOT_FOUND" });
   });
 
   it("verifies standalone portable proofs independently without relying on DB proof rows", async () => {
