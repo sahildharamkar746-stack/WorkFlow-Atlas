@@ -265,4 +265,147 @@ describe("Metadata validation core & HTTP handlers (AD-01 / AD-02 / AD-03 / AD-0
     );
     expect(getEmployer.status).toBe(403);
   });
+
+  it("enforces file magic-byte signatures, extension/MIME checks, and deterministic multi-issue accumulation", () => {
+    // 1. PNG signature mismatch + extension mismatch
+    const badPng = evaluateEvidenceMetadataSubmission({
+      submission: validSubmission(),
+      file: {
+        fileName: "evidence.txt",
+        contentType: "image/png",
+        bytes: new TextEncoder().encode("not-a-png"),
+      },
+    });
+    expect(badPng.status).toBe("needs_review");
+    expect(badPng.issues.map((i) => i.code)).toEqual([
+      "invalid_file_signature",
+      "file_extension_mismatch",
+    ]);
+
+    // 2. Unsupported MIME type
+    const badMime = evaluateEvidenceMetadataSubmission({
+      submission: validSubmission(),
+      file: {
+        fileName: "payload.exe",
+        contentType: "application/x-msdownload",
+        bytes: new Uint8Array([0x4d, 0x5a]),
+      },
+    });
+    expect(badMime.status).toBe("needs_review");
+    expect(badMime.issues.map((i) => i.code)).toEqual(["file_mime_mismatch"]);
+
+    // 3. Deterministic accumulation of multiple submission issues
+    const multi = evaluateEvidenceMetadataSubmission({
+      submission: {
+        schemaVersion: 2,
+        candidateId: "not-a-uuid",
+        event: {
+          ...validSubmission().event,
+          timestamp: "not-a-timestamp",
+          durationMinutes: -5,
+        },
+      },
+    });
+    expect(multi.status).toBe("needs_review");
+    expect(multi.issues.map((i) => `${i.field}:${i.code}`)).toEqual([
+      "schemaVersion:invalid_schema_version",
+      "candidateId:invalid_candidate_id",
+      "event.timestamp:invalid_timestamp",
+      "event.timestamp:invalid_timestamp",
+      "event.durationMinutes:invalid_field",
+    ]);
+  });
+
+  it("enforces 10 MiB file boundary, HTTP 413 payload limits, HTTP 415 media types, and malformed multipart errors", async () => {
+    const repo = makeInMemoryValidationRepo();
+    const handlers = createMetadataValidationHandlers({
+      authenticator: makeAuth(),
+      repository: repo,
+    });
+
+    // 1. JSON body > 64 KiB -> 413
+    const oversizedJson = JSON.stringify({
+      ...validSubmission(),
+      event: {
+        ...validSubmission().event,
+        description: "x".repeat(70 * 1024),
+      },
+    });
+    const res413Json = await handlers.validate(
+      new Request("http://localhost/api/v1/evidence/validate", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer candA",
+          "idempotency-key": IDEM_1,
+          "content-type": "application/json",
+        },
+        body: oversizedJson,
+      }),
+    );
+    expect(res413Json.status).toBe(413);
+
+    // 2. Multipart without boundary -> 415
+    const res415NoBoundary = await handlers.validate(
+      new Request("http://localhost/api/v1/evidence/validate", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer candA",
+          "idempotency-key": IDEM_1,
+          "content-type": "multipart/form-data",
+        },
+        body: "plain",
+      }),
+    );
+    expect(res415NoBoundary.status).toBe(415);
+
+    // 3. Malformed multipart with boundary -> 400
+    const res400Malformed = await handlers.validate(
+      new Request("http://localhost/api/v1/evidence/validate", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer candA",
+          "idempotency-key": IDEM_1,
+          "content-type": "multipart/form-data; boundary=----badboundary",
+        },
+        body: "not-valid-multipart-content",
+      }),
+    );
+    expect(res400Malformed.status).toBe(400);
+
+    // 4. Exactly 10 MiB text/plain file -> accepted (201)
+    const exact10MiB = new Uint8Array(10 * 1024 * 1024);
+    exact10MiB.fill(0x61); // 'a'
+    const formOk = new FormData();
+    formOk.set("payload", JSON.stringify(validSubmission()));
+    formOk.set("file", new File([exact10MiB], "exact-10mib.txt", { type: "text/plain" }));
+    const resExact10MiB = await handlers.validate(
+      new Request("http://localhost/api/v1/evidence/validate", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer candA",
+          "idempotency-key": "11111111-1111-4111-8111-111111111191",
+        },
+        body: formOk,
+      }),
+    );
+    expect(resExact10MiB.status).toBe(201);
+
+    // 5. > 10 MiB file -> 413 PAYLOAD_TOO_LARGE
+    const over10MiB = new Uint8Array(10 * 1024 * 1024 + 1);
+    over10MiB.fill(0x61);
+    const formOver = new FormData();
+    formOver.set("payload", JSON.stringify(validSubmission()));
+    formOver.set("file", new File([over10MiB], "over-10mib.txt", { type: "text/plain" }));
+    const resOver10MiB = await handlers.validate(
+      new Request("http://localhost/api/v1/evidence/validate", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer candA",
+          "idempotency-key": "11111111-1111-4111-8111-111111111192",
+        },
+        body: formOver,
+      }),
+    );
+    expect(resOver10MiB.status).toBe(413);
+  });
 });
