@@ -366,4 +366,26 @@ describe("Authoritative database key resolver precedence", () => {
     });
     await expect(authResolver.resolveKey("key-requested")).rejects.toBeInstanceOf(KeyRegistryError);
   });
+
+  it("buildRuntimeKeyResolver resolves authoritatively from DB for absent, empty, and [] env overrides, and fails closed on malformed env", async () => {
+    const mat = generateKeyMaterial("key-runtime-db");
+    const dbClient = makeSupabaseKeyClient(async (requested) => ({
+      data: requested === mat.keyId ? toDbRow(mat.record) : null,
+      error: null,
+    }));
+    const dbResolver = new SupabaseKeyResolver(dbClient as never);
+
+    for (const env of [{}, { WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "" }, { WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "[]" }]) {
+      const resolver = buildRuntimeKeyResolver({ dbResolver, env });
+      const resolved = await resolver.resolveKey(mat.keyId);
+      expect(resolved?.keyId).toBe(mat.keyId);
+      expect(resolved?.status).toBe("active");
+    }
+
+    const failClosed = buildRuntimeKeyResolver({
+      dbResolver,
+      env: { WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "{malformed" },
+    });
+    await expect(failClosed.resolveKey(mat.keyId)).rejects.toThrow(/invalid/i);
+  });
 });

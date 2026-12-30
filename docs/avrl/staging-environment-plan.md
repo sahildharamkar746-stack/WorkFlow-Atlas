@@ -52,7 +52,8 @@ Non-secret staging variable checklist (matching [`.env.example`](file:///c:/User
 - `SUPABASE_SERVICE_ROLE_KEY=<staging_service_role_key>`
 - `WORKFLOW_ATLAS_SIGNING_KEY_ID=staging-ed25519-2026-v1`
 - `WORKFLOW_ATLAS_SIGNING_PRIVATE_KEY_PEM=<staging_only_pkcs8_pem>`
-- `WORKFLOW_ATLAS_PUBLIC_KEYS_JSON=[]` *(authoritative lookup reads staging `public.crypto_signing_keys`; stale env fallback disabled by `AuthoritativeKeyResolver`)*
+- `WORKFLOW_ATLAS_PUBLIC_KEYS_JSON=[]` *(or omitted; authoritative lookup reads staging `public.crypto_signing_keys`; stale env fallback disabled by `AuthoritativeKeyResolver`. When populated, entries must use canonical `{ keyId, algorithm, format, publicKey, status, notBefore, ... }` schema; malformed non-empty values fail closed.)*
+- `STAGING_SEED_PUBLIC_KEYS_JSON=<canonical_3_key_json>` *(dedicated seed-only variable consumed by [`scripts/seed-staging-signing-keys.mjs`](file:///c:/Users/shlok/OneDrive/Desktop/incursion%2027/WorkFlow-Atlas/scripts/seed-staging-signing-keys.mjs), separate from runtime `WORKFLOW_ATLAS_PUBLIC_KEYS_JSON`)*
 - `NEXT_PUBLIC_EVIDENCE_API_READS=false` until Waves 1–4 pass **`SECURITY ACCEPTED`**.
 
 ### 3.4 Separate Ed25519 Signing Keys

@@ -9,6 +9,7 @@ import {
   evaluateKeyForSigning,
   parsePublicKeysJson,
 } from "@/lib/crypto/key-registry";
+import { buildSeedKeyRows } from "../scripts/seed-staging-signing-keys.mjs";
 import type { KeyRecord } from "@/lib/crypto/key-resolver";
 import { assertServerOnlyExecution } from "@/lib/crypto/server-guard";
 import {
@@ -112,6 +113,95 @@ describe("Key registry and lifecycle management", () => {
 
     expect(resolver).not.toBeNull();
     expect(resolver!.listPublicKeys()).toHaveLength(2);
+
+    // Absent, empty, and explicit [] return null or empty StaticKeyResolver
+    expect(createPublicKeyResolverFromEnv({})).toBeNull();
+    expect(createPublicKeyResolverFromEnv({ WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "   " })).toBeNull();
+    const emptyArrResolver = createPublicKeyResolverFromEnv({ WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "[]" });
+    expect(emptyArrResolver).not.toBeNull();
+    expect(emptyArrResolver!.listPublicKeys()).toHaveLength(0);
+
+    // Nested seed format and malformed JSON fail closed in runtime parser
+    expect(() =>
+      createPublicKeyResolverFromEnv({
+        WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: JSON.stringify([
+          {
+            keyId: "key-nested",
+            algorithm: "Ed25519",
+            publicKey: { format: "spki-pem", key: mat1.publicPem },
+            status: "active",
+            notBefore: "2026-01-01T00:00:00.000Z",
+          },
+        ]),
+      }),
+    ).toThrow(KeyRegistryError);
+    expect(() =>
+      createPublicKeyResolverFromEnv({ WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "{not-json" }),
+    ).toThrow(KeyRegistryError);
+  });
+
+  it("buildSeedKeyRows prefers STAGING_SEED_PUBLIC_KEYS_JSON with canonical schema and rejects invalid seed inputs", () => {
+    const k1 = generateEd25519Material("seed-active");
+    const k2 = generateEd25519Material("seed-rotated");
+    const k3 = generateEd25519Material("seed-revoked");
+
+    const canonicalSeed = [
+      {
+        keyId: k1.keyId,
+        algorithm: "Ed25519",
+        format: "spki-pem",
+        publicKey: k1.publicPem,
+        status: "active",
+        notBefore: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        keyId: k2.keyId,
+        algorithm: "Ed25519",
+        format: "spki-pem",
+        publicKey: k2.publicPem,
+        status: "rotated",
+        notBefore: "2026-01-01T00:00:00.000Z",
+        rotatedAt: "2026-06-01T00:00:00.000Z",
+        graceUntil: "2027-12-31T23:59:59.000Z",
+      },
+      {
+        keyId: k3.keyId,
+        algorithm: "Ed25519",
+        format: "spki-pem",
+        publicKey: k3.publicPem,
+        status: "revoked",
+        notBefore: "2026-01-01T00:00:00.000Z",
+        revokedAt: "2026-06-01T00:00:00.000Z",
+        revocationReason: "compromise",
+      },
+    ];
+
+    expect(parsePublicKeysJson(JSON.stringify(canonicalSeed))).toHaveLength(3);
+
+    const rows = buildSeedKeyRows({
+      WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "[]",
+      STAGING_SEED_PUBLIC_KEYS_JSON: JSON.stringify(canonicalSeed),
+    });
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatchObject({
+      key_id: "seed-active",
+      public_key_format: "spki-pem",
+      public_key_pem: k1.publicPem,
+      public_key_der_base64: null,
+      status: "active",
+    });
+
+    expect(() => buildSeedKeyRows({ WORKFLOW_ATLAS_PUBLIC_KEYS_JSON: "[]" })).toThrow(/Expected exactly 3/);
+    expect(() => buildSeedKeyRows({})).toThrow(/Missing STAGING_SEED_PUBLIC_KEYS_JSON/);
+    expect(() =>
+      buildSeedKeyRows({
+        STAGING_SEED_PUBLIC_KEYS_JSON: JSON.stringify([
+          { ...canonicalSeed[0], publicKey: k1.privatePem },
+          canonicalSeed[1],
+          canonicalSeed[2],
+        ]),
+      }),
+    ).toThrow(/Private key material/);
   });
 
   it("enforces valid key lifecycle transitions and signing eligibility", () => {
