@@ -1,11 +1,12 @@
 "use client";
 
 import { useState } from "react";
+import { CandidateOverview } from "@/components/dashboard/candidate-overview";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
 import { TokenSessionPanel } from "@/components/TokenSessionPanel";
 import { callApi, parseUuidList, UUID_REGEX } from "@/components/client-api";
 
-export default function CandidateDashboardPage() {
+function WorkspaceTools() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -351,4 +352,8 @@ export default function CandidateDashboardPage() {
       </section>
     </div>
   );
+}
+
+export default function CandidateDashboardPage() {
+  return <div className="page-stack"><CandidateOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><WorkspaceTools /></details></div>;
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { EmployerOverview } from "@/components/employer/employer-overview";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
 import { TokenSessionPanel } from "@/components/TokenSessionPanel";
 import { callApi, UUID_REGEX } from "@/components/client-api";
@@ -22,7 +23,7 @@ function classifyOutcome(result: ApiResultState | null): string | null {
   return null;
 }
 
-export default function EmployerDashboardPage() {
+function WorkspaceTools() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [disclosureId, setDisclosureId] = useState("");
@@ -180,4 +181,8 @@ export default function EmployerDashboardPage() {
       <ApiStatusBanner title="Employer API Response" result={result} />
     </div>
   );
+}
+
+export default function EmployerDashboardPage() {
+  return <div className="page-stack"><EmployerOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><WorkspaceTools /></details></div>;
 }

@@ -1,5 +1,7 @@
 "use client";
 
+import { PassportOverview } from "@/components/dashboard/passport-overview";
+
 import Link from "next/link";
 import { useState } from "react";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
@@ -7,7 +9,7 @@ import { TokenSessionPanel } from "@/components/TokenSessionPanel";
 import { callApi } from "@/components/client-api";
 import { Icon } from "@/components/dashboard/icons";
 
-export default function CandidatePassportPage() {
+function PassportWorkspaceTools() {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [evidenceResult, setEvidenceResult] = useState<ApiResultState | null>(null);
@@ -125,4 +127,8 @@ export default function CandidatePassportPage() {
       </section>
     </div>
   );
+}
+
+export default function CandidatePassportPage() {
+  return <div className="page-stack"><PassportOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><PassportWorkspaceTools /></details></div>;
 }
