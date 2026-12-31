@@ -1,0 +1,17 @@
+{
+  "p_candidate_id": "00000000-0000-0000-0000-000000000000",
+  "p_actor_id": "00000000-0000-0000-0000-000000000000",
+  "p_event_id": "00000000-0000-0000-0000-000000000000",
+  "p_persona": "genuine",
+  "p_event_type": "task_completed",
+  "p_title": "test",
+  "p_description": "test",
+  "p_timestamp": "2024-01-01T00:00:00Z",
+  "p_duration_minutes": 1,
+  "p_source": "synthetic",
+  "p_evidence_reference": "test",
+  "p_validator_version": "test",
+  "p_payload_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "p_idempotency_key": "00000000-0000-0000-0000-000000000000",
+  "p_request_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+}
