@@ -5,7 +5,9 @@ import { useState } from "react";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
 import { TokenSessionPanel } from "@/components/TokenSessionPanel";
 import { callApi, parseUuidList, UUID_REGEX } from "@/components/client-api";
+import { DisclosureEditor } from "@/components/dashboard/disclosure-editor";
 import { Icon } from "@/components/dashboard/icons";
+import "../../member4.css";
 
 export default function CandidateDisclosurePage() {
   const [token, setToken] = useState("");
@@ -185,6 +187,14 @@ export default function CandidateDisclosurePage() {
 
       {clientError ? <div className="banner banner-err">{clientError}</div> : null}
       <ApiStatusBanner title="Disclosure API Response" result={result} />
+
+      <section className="card stack-sm">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+          <h2 style={{ margin: 0 }}>Member 4 Interactive Disclosure Preview (Synthetic Sample)</h2>
+          <span className="badge badge-warn">Demo Preview Only — Not Live DB</span>
+        </div>
+        <DisclosureEditor />
+      </section>
     </div>
   );
 }
