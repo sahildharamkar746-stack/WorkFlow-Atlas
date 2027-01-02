@@ -9,30 +9,37 @@ export interface ProvisioningTarget {
 export interface ProvisionedUserRecord {
   id: string;
   email: string;
+  email_confirmed_at?: string | null;
   app_metadata?: Record<string, unknown>;
   user_metadata?: Record<string, unknown>;
 }
 
 export interface AuthAdminClientPort {
   listUsers(): Promise<{ data: { users: ProvisionedUserRecord[] }; error: { message: string } | null }>;
-  inviteUserByEmail(
-    email: string,
-    options: { data?: Record<string, unknown>; redirectTo?: string },
-  ): Promise<{ data: { user: ProvisionedUserRecord | null }; error: { message: string } | null }>;
-  updateUserById(
-    userId: string,
-    attributes: { app_metadata: { role: ActorRole } },
-  ): Promise<{ data: { user: ProvisionedUserRecord | null }; error: { message: string } | null }>;
+  createUser(attributes: {
+    email: string;
+    email_confirm: false;
+    app_metadata: { role: ActorRole };
+  }): Promise<{ data: { user: ProvisionedUserRecord | null }; error: { message: string } | null }>;
   getUserById(
     userId: string,
   ): Promise<{ data: { user: ProvisionedUserRecord | null }; error: { message: string } | null }>;
+  generateLink(params: {
+    type: "invite";
+    email: string;
+    options?: { redirectTo?: string };
+  }): Promise<{
+    data: { properties?: { action_link?: string }; user: ProvisionedUserRecord | null };
+    error: { message: string } | null;
+  }>;
 }
 
 export interface ProvisioningResult {
   email: string;
   role: ActorRole;
   userId: string;
-  action: "invited" | "already_provisioned";
+  action: "provisioned_and_link_generated" | "already_provisioned";
+  linkDelivered: boolean;
 }
 
 const VALID_ROLES = new Set<ActorRole>(["candidate", "employer", "reviewer"]);
@@ -68,16 +75,27 @@ export function assertServerAdminConfig(env: Record<string, string | undefined>)
 }
 
 /**
- * Idempotent, fail-closed server-side Auth Admin provisioning workflow.
- * - Rejects duplicate emails and conflicting existing roles.
- * - Assigns role strictly via server-controlled app_metadata (never user_metadata).
- * - Re-reads the user record to verify trusted app_metadata.role before returning.
- * - Never logs keys, tokens, or invitation URLs.
+ * Race-free, idempotent, fail-closed server-side Auth Admin provisioning workflow.
+ *
+ * Sequence for new identities:
+ *   1. createUser({ email, email_confirm: false, app_metadata: { role } })
+ *      — trusted role is persisted atomically BEFORE any invite link exists.
+ *   2. getUserById(userId)
+ *      — independent read confirms trusted app_metadata.role before link generation.
+ *   3. generateLink({ type: "invite", email, options: { redirectTo } })
+ *      — generates invite link only after role verification passes.
+ *   4. Optional deliverInviteLink callback sends the link out-of-band without
+ *      returning or logging the action_link / token.
+ *
+ * Note: Never chains createUser() with inviteUserByEmail(), because Supabase GoTrue
+ * rejects inviteUserByEmail() for already-registered emails. If step 3 or 4 fails,
+ * the unconfirmed user remains safely scoped with its trusted app_metadata.role.
  */
 export async function provisionProductionIdentities(params: {
   admin: AuthAdminClientPort;
   targets: readonly ProvisioningTarget[];
   redirectTo?: string;
+  deliverInviteLink?: (delivery: { email: string; role: ActorRole; actionLink: string }) => Promise<void>;
 }): Promise<ProvisioningResult[]> {
   assertServerOnlyExecution("provisionProductionIdentities");
   validateProvisioningTargets(params.targets);
@@ -94,46 +112,46 @@ export async function provisionProductionIdentities(params: {
     }
   }
 
+  // Pre-flight conflict check across the ENTIRE batch before creating any user or link.
+  for (const target of params.targets) {
+    const email = target.email.trim().toLowerCase();
+    const existing = byEmail.get(email);
+    if (existing && existing.app_metadata?.role !== target.role) {
+      throw new Error(
+        `Conflicting existing role for '${email}': expected '${target.role}', found '${String(existing.app_metadata?.role ?? "none")}'.`,
+      );
+    }
+  }
+
   const results: ProvisioningResult[] = [];
   for (const target of params.targets) {
     const email = target.email.trim().toLowerCase();
     const existing = byEmail.get(email);
 
     if (existing) {
-      const existingRole = existing.app_metadata?.role;
-      if (existingRole !== target.role) {
-        throw new Error(
-          `Conflicting existing role for '${email}': expected '${target.role}', found '${String(existingRole ?? "none")}'.`,
-        );
-      }
       results.push({
         email,
         role: target.role,
         userId: existing.id,
         action: "already_provisioned",
+        linkDelivered: false,
       });
       continue;
     }
 
-    const inviteRes = await params.admin.inviteUserByEmail(
+    const createRes = await params.admin.createUser({
       email,
-      params.redirectTo ? { redirectTo: params.redirectTo } : {},
-    );
-    if (inviteRes.error || !inviteRes.data.user) {
-      throw new Error(`Invitation failed for '${email}': ${inviteRes.error?.message ?? "no user returned"}`);
-    }
-
-    const userId = inviteRes.data.user.id;
-    const updateRes = await params.admin.updateUserById(userId, {
+      email_confirm: false,
       app_metadata: { role: target.role },
     });
-    if (updateRes.error || !updateRes.data.user) {
-      throw new Error(`Role assignment failed for '${email}': ${updateRes.error?.message ?? "no user returned"}`);
+    if (createRes.error || !createRes.data.user) {
+      throw new Error(`User creation failed for '${email}': ${createRes.error?.message ?? "no user returned"}`);
     }
 
+    const userId = createRes.data.user.id;
     const verifyRes = await params.admin.getUserById(userId);
     if (verifyRes.error || !verifyRes.data.user) {
-      throw new Error(`Post-assignment verification failed for '${email}'.`);
+      throw new Error(`Post-creation verification failed for '${email}'.`);
     }
     const verifiedRole = verifyRes.data.user.app_metadata?.role;
     if (verifiedRole !== target.role) {
@@ -142,11 +160,30 @@ export async function provisionProductionIdentities(params: {
       );
     }
 
+    const linkRes = await params.admin.generateLink({
+      type: "invite",
+      email,
+      ...(params.redirectTo ? { options: { redirectTo: params.redirectTo } } : {}),
+    });
+    const actionLink = linkRes.data.properties?.action_link;
+    if (linkRes.error || !actionLink) {
+      throw new Error(
+        `Invite link generation failed for '${email}' (user retained unconfirmed with verified role '${target.role}'): ${linkRes.error?.message ?? "missing action link"}`,
+      );
+    }
+
+    let linkDelivered = false;
+    if (params.deliverInviteLink) {
+      await params.deliverInviteLink({ email, role: target.role, actionLink });
+      linkDelivered = true;
+    }
+
     results.push({
       email,
       role: target.role,
       userId,
-      action: "invited",
+      action: "provisioned_and_link_generated",
+      linkDelivered,
     });
   }
 

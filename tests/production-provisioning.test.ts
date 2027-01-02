@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   assertServerAdminConfig,
   provisionProductionIdentities,
@@ -16,40 +16,47 @@ const TARGETS = [
 
 function createInMemoryAdmin(
   initial: ProvisionedUserRecord[] = [],
-  options?: { corruptVerifyRole?: boolean },
-): AuthAdminClientPort & { users: ProvisionedUserRecord[]; invitedCount: number } {
+  options?: {
+    corruptVerifyRole?: boolean;
+    failListUsers?: boolean;
+    failCreateUser?: boolean;
+    failGenerateLink?: boolean;
+  },
+): AuthAdminClientPort & { users: ProvisionedUserRecord[]; callOrder: string[]; linkGeneratedCount: number } {
   const users: ProvisionedUserRecord[] = structuredClone(initial);
-  let invitedCount = 0;
+  const callOrder: string[] = [];
+  let linkGeneratedCount = 0;
 
   return {
     users,
-    get invitedCount() {
-      return invitedCount;
+    callOrder,
+    get linkGeneratedCount() {
+      return linkGeneratedCount;
     },
     async listUsers() {
+      callOrder.push("listUsers");
+      if (options?.failListUsers) {
+        return { data: { users: [] }, error: { message: "admin list failed" } };
+      }
       return { data: { users: structuredClone(users) }, error: null };
     },
-    async inviteUserByEmail(email, opts) {
-      if (opts?.data && "role" in opts.data) {
-        return { data: { user: null }, error: { message: "must not set role in user_metadata" } };
+    async createUser(attrs) {
+      callOrder.push(`createUser:${attrs.email}:${attrs.app_metadata.role}`);
+      if (options?.failCreateUser) {
+        return { data: { user: null }, error: { message: "create failed" } };
       }
-      invitedCount += 1;
       const user: ProvisionedUserRecord = {
-        id: `00000000-0000-4000-8000-00000000000${invitedCount}`,
-        email,
-        app_metadata: {},
+        id: `00000000-0000-4000-8000-00000000000${users.length + 1}`,
+        email: attrs.email,
+        email_confirmed_at: null,
+        app_metadata: { role: attrs.app_metadata.role },
         user_metadata: {},
       };
       users.push(user);
       return { data: { user: structuredClone(user) }, error: null };
     },
-    async updateUserById(userId, attrs) {
-      const user = users.find((u) => u.id === userId);
-      if (!user) return { data: { user: null }, error: { message: "not found" } };
-      user.app_metadata = { ...user.app_metadata, ...attrs.app_metadata };
-      return { data: { user: structuredClone(user) }, error: null };
-    },
     async getUserById(userId) {
+      callOrder.push(`getUserById:${userId}`);
       const user = users.find((u) => u.id === userId);
       if (!user) return { data: { user: null }, error: { message: "not found" } };
       if (options?.corruptVerifyRole) {
@@ -57,22 +64,68 @@ function createInMemoryAdmin(
       }
       return { data: { user: structuredClone(user) }, error: null };
     },
+    async generateLink(params) {
+      callOrder.push(`generateLink:${params.email}`);
+      if (options?.failGenerateLink) {
+        return { data: { user: null }, error: { message: "link generation failed" } };
+      }
+      linkGeneratedCount += 1;
+      const user = users.find((u) => u.email === params.email) ?? null;
+      return {
+        data: {
+          properties: { action_link: `https://example.supabase.co/auth/v1/verify?token=SECRET_TOKEN_${linkGeneratedCount}` },
+          user: user ? structuredClone(user) : null,
+        },
+        error: null,
+      };
+    },
   };
 }
 
-describe("Production Auth Admin provisioning", () => {
-  it("invites distinct accounts and assigns trusted app_metadata.role (never user_metadata)", async () => {
+describe("Race-free production Auth Admin provisioning", () => {
+  it("persists trusted app_metadata.role BEFORE generating or delivering any invite link", async () => {
     const admin = createInMemoryAdmin();
+    const deliver = vi.fn(async () => {});
     const results = await provisionProductionIdentities({
       admin,
       targets: TARGETS,
-      redirectTo: "https://workflow-atlas-chi.vercel.app/login",
+      redirectTo: "https://workflow-atlas-chi.vercel.app/auth/callback",
+      deliverInviteLink: deliver,
     });
 
     expect(results).toHaveLength(3);
-    expect(results.every((r) => r.action === "invited")).toBe(true);
+    expect(results.every((r) => r.action === "provisioned_and_link_generated" && r.linkDelivered)).toBe(true);
     expect(admin.users.map((u) => u.app_metadata?.role)).toEqual(["candidate", "employer", "reviewer"]);
+    expect(admin.users.every((u) => u.email_confirmed_at === null)).toBe(true);
     expect(admin.users.every((u) => u.user_metadata?.role === undefined)).toBe(true);
+    expect(deliver).toHaveBeenCalledTimes(3);
+
+    // Strictly verify order for first identity: createUser -> getUserById -> generateLink
+    expect(admin.callOrder.slice(0, 4)).toEqual([
+      "listUsers",
+      "createUser:shlokthakur117+candidate@gmail.com:candidate",
+      "getUserById:00000000-0000-4000-8000-000000000001",
+      "generateLink:shlokthakur117+candidate@gmail.com",
+    ]);
+
+    // Never leaks action_link or SECRET_TOKEN into return value
+    expect(JSON.stringify(results)).not.toContain("SECRET_TOKEN");
+  });
+
+  it("halts before generating any invite link when role verification fails", async () => {
+    const admin = createInMemoryAdmin([], { corruptVerifyRole: true });
+    const deliver = vi.fn(async () => {});
+
+    await expect(
+      provisionProductionIdentities({
+        admin,
+        targets: [{ email: "shlokthakur117+reviewer@gmail.com", role: "reviewer" }],
+        deliverInviteLink: deliver,
+      }),
+    ).rejects.toThrow(/Role verification mismatch/);
+
+    expect(admin.linkGeneratedCount).toBe(0);
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it("rejects duplicate emails in single-role model", () => {
@@ -98,9 +151,10 @@ describe("Production Auth Admin provisioning", () => {
       /Conflicting existing role/,
     );
     expect(admin.users[0].app_metadata?.role).toBe("candidate");
+    expect(admin.linkGeneratedCount).toBe(0);
   });
 
-  it("is idempotent when identities already exist with matching app_metadata.role", async () => {
+  it("is idempotent for existing identities with matching app_metadata.role (no duplicate invites)", async () => {
     const admin = createInMemoryAdmin([
       {
         id: "11111111-1111-4111-8111-111111111111",
@@ -111,9 +165,31 @@ describe("Production Auth Admin provisioning", () => {
 
     const results = await provisionProductionIdentities({ admin, targets: TARGETS });
     expect(results[0].action).toBe("already_provisioned");
-    expect(results[1].action).toBe("invited");
-    expect(results[2].action).toBe("invited");
-    expect(admin.invitedCount).toBe(2);
+    expect(results[0].linkDelivered).toBe(false);
+    expect(results[1].action).toBe("provisioned_and_link_generated");
+    expect(results[2].action).toBe("provisioned_and_link_generated");
+    expect(admin.linkGeneratedCount).toBe(2);
+  });
+
+  it("fails closed when generateLink fails while preserving the unconfirmed user's verified role", async () => {
+    const admin = createInMemoryAdmin([], { failGenerateLink: true });
+    await expect(
+      provisionProductionIdentities({
+        admin,
+        targets: [{ email: "shlokthakur117+candidate@gmail.com", role: "candidate" }],
+      }),
+    ).rejects.toThrow(/retained unconfirmed with verified role 'candidate'/);
+    expect(admin.users[0].app_metadata?.role).toBe("candidate");
+  });
+
+  it("fails closed on Admin API listUsers / createUser errors", async () => {
+    await expect(
+      provisionProductionIdentities({ admin: createInMemoryAdmin([], { failListUsers: true }), targets: TARGETS }),
+    ).rejects.toThrow(/Failed to inspect existing Auth users/);
+
+    await expect(
+      provisionProductionIdentities({ admin: createInMemoryAdmin([], { failCreateUser: true }), targets: TARGETS }),
+    ).rejects.toThrow(/User creation failed/);
   });
 
   it("fails closed when SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing", () => {
@@ -121,16 +197,6 @@ describe("Production Auth Admin provisioning", () => {
     expect(() => assertServerAdminConfig({ SUPABASE_URL: "https://example.supabase.co" })).toThrow(
       /Missing required SUPABASE_URL/,
     );
-  });
-
-  it("fails closed when post-assignment metadata verification mismatches", async () => {
-    const admin = createInMemoryAdmin([], { corruptVerifyRole: true });
-    await expect(
-      provisionProductionIdentities({
-        admin,
-        targets: [{ email: "shlokthakur117+reviewer@gmail.com", role: "reviewer" }],
-      }),
-    ).rejects.toThrow(/Role verification mismatch/);
   });
 
   it("ignores client-side user_metadata.role when checking existing role", async () => {

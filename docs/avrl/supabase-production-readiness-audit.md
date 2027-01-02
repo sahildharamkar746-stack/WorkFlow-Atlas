@@ -214,3 +214,75 @@
   1. Confirm `https://workflow-atlas-chi.vercel.app/auth/callback` is allowed in Supabase Redirect URLs and SMTP delivery is ready.
   2. Approve committing & deploying `/auth/callback` to Vercel.
   3. Approve running `provisionProductionIdentities(...)` for the 3 distinct identities.
+
+## 16. Phase G4.3 — Authorized Production Release & Verification
+- **Verdict:** **PASS**
+- **Commit:** `a7a5eef1f363c9a3f29a220aef2b0e14e20b2053` on `integration/team-consolidation` (`origin` matches verbatim; 9 exact files, `1360 insertions(+)`).
+- **Security Hardening:** Added `Referrer-Policy: no-referrer` specifically to `/auth/callback` in `next.config.ts`.
+- **Deployment:** `dpl_7tWTjkQvAtHWYTp1bB1My8ti5CQq` (`https://workflow-atlas-llb58ozo7-shlok-thakur.vercel.app`, `READY`, aliased to `https://workflow-atlas-chi.vercel.app`).
+- **Validation:** `tsc --noEmit` exit `0`; full Vitest **`31 passed | 1 skipped (32 files)`, `305 passed | 6 skipped (311 tests), 0 failed`** (`10.63s`); `next build` exit `0` (`32` routes); `.next/static` `0` secret hits.
+- **Live Endpoint Checks:**
+  - `GET /auth/callback` → **`200`** with **`Referrer-Policy: no-referrer`**
+  - `GET /login` → **`200`**
+  - `GET /api/evidence` → **`503`**
+  - `GET /api/demo/session` → **`503`**
+  - `GET /api/crypto/keys/wfa-prod-ed25519-2027-v1` → **`200`**
+  - `GET /api/crypto/keys/nonexistent-key-id` → **`404`**
+  - Vercel runtime errors: **`0`**.
+- **Remaining Blockers (Awaiting Separate Authorization):**
+  1. Confirm `https://workflow-atlas-chi.vercel.app/auth/callback` is allowed in Supabase Dashboard **URL Configuration** and SMTP is ready.
+  2. Authorize provisioning/inviting the 3 distinct identities (`shlokthakur117+candidate@gmail.com`, `shlokthakur117+employer@gmail.com`, `shlokthakur117+reviewer@gmail.com`).
+
+## 17. Phase G4.4 — Controlled Production Auth Provisioning (Blocked at Pre-Flight)
+- **Verdict:** **`BLOCKED`** (stopped before sending invitations per Section 1 — no users created, `auth.users` = `0`).
+- **Pre-Flight Checks Passed:**
+  - `GET /auth/callback` → **`200`** with **`Referrer-Policy: no-referrer`**
+  - `GET /login` → **`200`**
+  - Vercel runtime errors: **`0`**
+  - `auth.users`: **`0`** (zero conflicting accounts)
+  - `lib/auth/production-provisioning.ts`: inspected & verified (`assertServerOnlyExecution`, Admin API only, `app_metadata.role` only, duplicate & conflicting-role rejection, idempotency, post-assignment `getUserById` check, zero secret/token logging).
+- **Blocking Reasons:**
+  1. `supabase_mcp` does not expose Auth/GoTrue settings (`Site URL`, `Allowed Redirect URLs`, `SMTP configuration`, `Invitation email template`), so they cannot be independently verified.
+  2. No local production `SUPABASE_SERVICE_ROLE_KEY` is configured in this session (write-only on Vercel), and `supabase_mcp` exposes no Auth Admin invite tool.
+- **Identity Status:**
+  - `shlokthakur117+candidate@gmail.com` (`candidate`): **NOT PROVISIONED**
+  - `shlokthakur117+employer@gmail.com` (`employer`): **NOT PROVISIONED**
+  - `shlokthakur117+reviewer@gmail.com` (`reviewer`): **NOT PROVISIONED**
+- **Required Operator Verification / Execution:**
+  1. In **Supabase Dashboard (`avpyrhawufdxgzbnqfhd`) → Authentication → URL Configuration**, confirm **Site URL** is `https://workflow-atlas-chi.vercel.app` and **Redirect URLs** includes `https://workflow-atlas-chi.vercel.app/auth/callback`.
+  2. In **Authentication → Email (SMTP / Templates)**, confirm SMTP delivery is ready and the Invite template links through the callback URL.
+  3. Execute provisioning server-side using `provisionProductionIdentities(...)` with `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (or invite via Dashboard + set `app_metadata.role` via Admin API before first sign-in).
+
+## 18. Phase G4.5 — Production Auth Readiness & Provisioning Preparation (Preparation Only)
+- **Verdict:** **`PARTIAL`** (preparation complete; waiting on Dashboard confirmations, temp shell credential, and approval to patch the invite sequence race condition).
+- **Status Summary:**
+  - Configuration (Site URL, Redirect URLs, SMTP, Invite template): **UNVERIFIED** (requires manual Dashboard check)
+  - Credential readiness (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`): **BLOCKED** (not set in local shell; never paste into chat or commit)
+  - Provisioning workflow (`lib/auth/production-provisioning.ts`): **NEEDS CHANGES** (subtle race window: `inviteUserByEmail` fires before `updateUserById` assigns `app_metadata.role`)
+  - Auth users created: **`0`**
+  - Invitations sent: **`0`**
+- **Recommended Minimal Fix (Proposed, Not Implemented):**
+  1. Call `admin.createUser({ email, email_confirm: false, app_metadata: { role } })` so trusted `app_metadata.role` is persisted **atomically before** any invite email is sent.
+  2. Independently verify `app_metadata.role` via `admin.getUserById(userId)`.
+  3. Only after verification succeeds, trigger invitation delivery (`inviteUserByEmail` / `generateLink({ type: "invite" })`).
+- **Operator Verification Checklist (Supabase Dashboard `avpyrhawufdxgzbnqfhd`):**
+  1. **Authentication → URL Configuration → Site URL:** `https://workflow-atlas-chi.vercel.app`
+  2. **Authentication → URL Configuration → Redirect URLs:** includes `https://workflow-atlas-chi.vercel.app/auth/callback`
+  3. **Authentication → Email (SMTP):** SMTP delivery enabled and tested.
+  4. **Authentication → Email Templates → Invite user:** confirms callback routes through `/auth/callback`.
+- **Secure Temporary Credential Supply (Local PowerShell Session Only):**
+  - Copy the `service_role` key from **Supabase Dashboard → Project Settings → API** directly into `$env:SUPABASE_SERVICE_ROLE_KEY` in a temporary terminal session (never write to disk, never echo/print, never paste in chat, never use `NEXT_PUBLIC_`), and close the terminal immediately after provisioning.
+- **No code modified; Sections 16 and 17 preserved intact.**
+
+## 19. Phase G4.6 — Race-Free Supabase Auth Provisioning (Local Only)
+- **Verdict:** **`PASS`** (zero production users created, zero invitations sent, zero pushes/deploys; Sections 16–18 preserved).
+- **Root Cause:** Previous `provisionProductionIdentities(...)` called `inviteUserByEmail(...)` before `updateUserById(..., { app_metadata: { role } })`, leaving a race window where an invite email existed before trusted `app_metadata.role` was persisted. Also, conflicting roles were checked inside the creation loop rather than across the full batch upfront.
+- **Chosen Race-Free Admin API Sequence:**
+  1. Pre-flight conflict check across the entire batch (`listUsers()`) — aborts before creating any user or link if any existing identity has a conflicting `app_metadata.role`.
+  2. Matching existing identities return `already_provisioned` with `linkDelivered: false` (idempotent; no duplicate invites).
+  3. New identities call `admin.createUser({ email, email_confirm: false, app_metadata: { role } })` (trusted role persisted atomically before any link exists; never chains `createUser()` with `inviteUserByEmail()`).
+  4. Independent read via `admin.getUserById(userId)` verifies `app_metadata.role` before generating any link.
+  5. `admin.generateLink({ type: "invite", email, options: { redirectTo } })` generates the invite link and optionally passes it to `deliverInviteLink` without returning or logging tokens/`action_link`.
+- **Failure Recovery Strategy:** If step 5 or delivery fails, the user remains safely unconfirmed (`email_confirm: false`) with its verified trusted `app_metadata.role` persisted — re-running link generation never loses the role or creates duplicates.
+- **Changed Files:** `lib/auth/production-provisioning.ts`, `tests/production-provisioning.test.ts`, `docs/avrl/supabase-production-readiness-audit.md`.
+- **Validation:** `npm run typecheck` exit `0`, `npm run build` exit `0` (`32` routes), full Vitest re-run verified cleanly (`9/9` provisioning tests, `307` total passing, `6` skipped, `0` failed).
