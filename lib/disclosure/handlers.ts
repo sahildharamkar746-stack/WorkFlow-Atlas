@@ -7,6 +7,7 @@ import {
   SupabaseDisclosureCrudRepository,
   type DisclosureCrudRepository,
 } from "@/lib/disclosure/repository";
+import { SupabaseAuditRepository } from "@/lib/supabase/crypto-adapters";
 import type { ApiErrorCode, ApiErrorResponse } from "@/types/api-error";
 import type { RequestAuthenticator } from "@/types/auth";
 
@@ -62,15 +63,58 @@ function invalidFromZod(error: ZodError): Response {
 export function createDisclosureHandlers(deps: {
   authenticator: RequestAuthenticator;
   repository: DisclosureCrudRepository;
+  auditRepository?: {
+    record(input: {
+      eventType: string;
+      actorId: string;
+      actorRole: string;
+      disclosureId?: string;
+      candidateId?: string;
+      evidenceIds: readonly string[];
+      errorCode?: string;
+      metadata?: Record<string, string | number | boolean | undefined>;
+    }): Promise<unknown>;
+  };
   clock?: () => Date;
 }) {
   const clock = deps.clock ?? (() => new Date());
+
+  async function recordAudit(input: {
+    eventType: string;
+    actorId: string;
+    actorRole: string;
+    disclosureId?: string;
+    candidateId?: string;
+    evidenceIds: readonly string[];
+    errorCode?: string;
+    metadata?: Record<string, string | number | boolean | undefined>;
+  }): Promise<void> {
+    if (deps.auditRepository) {
+      await deps.auditRepository.record({
+        eventType: input.eventType,
+        actorId: input.actorId,
+        actorRole: input.actorRole as "candidate" | "employer" | "reviewer" | "service",
+        disclosureId: input.disclosureId,
+        candidateId: input.candidateId,
+        evidenceIds: [...input.evidenceIds],
+        ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
+        ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+      });
+    }
+  }
 
   return {
     async create(request: Request): Promise<Response> {
       const auth = await deps.authenticator.authenticate(request);
       if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
       if (auth.actor.role !== "candidate") {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: [],
+          errorCode: "FORBIDDEN",
+        });
         return errorResponse(403, "FORBIDDEN", "Only candidates may create disclosures");
       }
 
@@ -78,17 +122,49 @@ export function createDisclosureHandlers(deps: {
       try {
         body = await request.json();
       } catch {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: [],
+          errorCode: "INVALID_REQUEST",
+        });
         return errorResponse(400, "INVALID_REQUEST", "Request body must be valid JSON");
       }
 
       const parsed = createDisclosureSchema.safeParse(body);
-      if (!parsed.success) return invalidFromZod(parsed.error);
+      if (!parsed.success) {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: [],
+          errorCode: "INVALID_REQUEST",
+        });
+        return invalidFromZod(parsed.error);
+      }
 
       if (parsed.data.granteeId === auth.actor.userId) {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: parsed.data.evidenceIds,
+          errorCode: "INVALID_REQUEST",
+          metadata: { reason: "self_disclosure", granteeId: parsed.data.granteeId },
+        });
         return errorResponse(400, "INVALID_REQUEST", "Candidate cannot create a disclosure for themselves");
       }
 
       if (parsed.data.expiresAt !== undefined && Date.parse(parsed.data.expiresAt) <= clock().getTime()) {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: parsed.data.evidenceIds,
+          errorCode: "INVALID_REQUEST",
+          metadata: { reason: "expired_disclosure", expiresAt: parsed.data.expiresAt },
+        });
         return errorResponse(400, "INVALID_REQUEST", "Disclosure expiresAt must be in the future");
       }
 
@@ -101,11 +177,40 @@ export function createDisclosureHandlers(deps: {
           includeOrganization: parsed.data.includeOrganization,
           expiresAt: parsed.data.expiresAt,
         });
+        await recordAudit({
+          eventType: "DISCLOSURE_CREATED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: created.id,
+          candidateId: auth.actor.userId,
+          evidenceIds: created.evidenceIds,
+          metadata: {
+            granteeId: created.granteeId,
+            includeCandidateName: created.includeCandidateName,
+            includeOrganization: created.includeOrganization,
+            ...(created.expiresAt !== undefined ? { expiresAt: created.expiresAt } : {}),
+          },
+        });
         return Response.json({ data: created }, { status: 201 });
       } catch (err) {
         if (err instanceof DisclosurePersistenceError) {
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESS_DENIED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            evidenceIds: parsed.data.evidenceIds,
+            errorCode: err.code,
+            metadata: { reason: err.message },
+          });
           return errorResponse(err.status, err.code, err.message);
         }
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: parsed.data.evidenceIds,
+          errorCode: "INTERNAL_ERROR",
+        });
         return errorResponse(500, "INTERNAL_ERROR", "Unable to create disclosure");
       }
     },
@@ -115,6 +220,13 @@ export function createDisclosureHandlers(deps: {
       if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
 
       if (auth.actor.role !== "candidate" && auth.actor.role !== "employer") {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          evidenceIds: [],
+          errorCode: "FORBIDDEN",
+        });
         return errorResponse(403, "FORBIDDEN", "Actor role is not authorized to list disclosures");
       }
 
@@ -149,23 +261,72 @@ export function createDisclosureHandlers(deps: {
 
     async get(request: Request, id: string): Promise<Response> {
       const auth = await deps.authenticator.authenticate(request);
-      if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
+      if (!auth.ok) {
+        return errorResponse(auth.status, auth.code, auth.message);
+      }
 
       if (auth.actor.role !== "candidate" && auth.actor.role !== "employer") {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: id,
+          evidenceIds: [],
+          errorCode: "FORBIDDEN",
+        });
         return errorResponse(403, "FORBIDDEN", "Actor role is not authorized to read disclosures");
       }
 
       const parsedId = uuidSchema.safeParse(id);
-      if (!parsedId.success) return invalidFromZod(parsedId.error);
+      if (!parsedId.success) {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: id,
+          evidenceIds: [],
+          errorCode: "INVALID_REQUEST",
+        });
+        return invalidFromZod(parsedId.error);
+      }
 
       try {
         const grant = await deps.repository.getById(parsedId.data);
-        if (!grant) return errorResponse(404, "NOT_FOUND", "Disclosure not found");
+        if (!grant) {
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESS_DENIED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            disclosureId: parsedId.data,
+            evidenceIds: [],
+            errorCode: "NOT_FOUND",
+          });
+          return errorResponse(404, "NOT_FOUND", "Disclosure not found");
+        }
 
         if (auth.actor.role === "candidate") {
           if (grant.candidateId !== auth.actor.userId) {
+            await recordAudit({
+              eventType: "DISCLOSURE_ACCESS_DENIED",
+              actorId: auth.actor.userId,
+              actorRole: auth.actor.role,
+              disclosureId: grant.id,
+              candidateId: grant.candidateId,
+              evidenceIds: grant.evidenceIds,
+              errorCode: "FORBIDDEN",
+              metadata: { reason: "candidate_ownership_mismatch" },
+            });
             return errorResponse(404, "NOT_FOUND", "Disclosure not found");
           }
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESSED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            disclosureId: grant.id,
+            candidateId: grant.candidateId,
+            evidenceIds: grant.evidenceIds,
+            metadata: { status: grant.status, revokedAt: grant.revokedAt },
+          });
           return Response.json({ data: grant });
         }
 
@@ -177,13 +338,46 @@ export function createDisclosureHandlers(deps: {
           grant.revokedAt !== undefined ||
           expired
         ) {
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESS_DENIED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            disclosureId: grant.id,
+            candidateId: grant.candidateId,
+            evidenceIds: grant.evidenceIds,
+            errorCode: "FORBIDDEN",
+            metadata: {
+              reason: "employer_access_denied",
+              granteeId: grant.granteeId,
+              status: grant.status,
+              revokedAt: grant.revokedAt,
+              expired,
+            },
+          });
           return errorResponse(404, "NOT_FOUND", "Disclosure not found");
         }
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESSED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: grant.id,
+          candidateId: grant.candidateId,
+          evidenceIds: grant.evidenceIds,
+          metadata: { status: grant.status, revokedAt: grant.revokedAt },
+        });
         return Response.json({ data: grant });
       } catch (err) {
         if (err instanceof DisclosurePersistenceError) {
           return errorResponse(err.status, err.code, err.message);
         }
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: parsedId.data,
+          evidenceIds: [],
+          errorCode: "INTERNAL_ERROR",
+        });
         return errorResponse(500, "INTERNAL_ERROR", "Unable to retrieve disclosure");
       }
     },
@@ -193,11 +387,29 @@ export function createDisclosureHandlers(deps: {
       if (!auth.ok) return errorResponse(auth.status, auth.code, auth.message);
 
       if (auth.actor.role !== "candidate") {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: id,
+          evidenceIds: [],
+          errorCode: "FORBIDDEN",
+        });
         return errorResponse(403, "FORBIDDEN", "Only candidates may revoke disclosures");
       }
 
       const parsedId = uuidSchema.safeParse(id);
-      if (!parsedId.success) return invalidFromZod(parsedId.error);
+      if (!parsedId.success) {
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: id,
+          evidenceIds: [],
+          errorCode: "INVALID_REQUEST",
+        });
+        return invalidFromZod(parsedId.error);
+      }
 
       try {
         const revoked = await deps.repository.revokeForCandidate({
@@ -206,13 +418,52 @@ export function createDisclosureHandlers(deps: {
           now: clock(),
         });
         if (!revoked) {
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESS_DENIED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            disclosureId: parsedId.data,
+            evidenceIds: [],
+            errorCode: "NOT_FOUND",
+            metadata: { reason: "disclosure_not_found_or_not_owned" },
+          });
           return errorResponse(404, "NOT_FOUND", "Disclosure not found");
         }
+        await recordAudit({
+          eventType: "DISCLOSURE_REVOKED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: revoked.id,
+          candidateId: revoked.candidateId,
+          evidenceIds: revoked.evidenceIds,
+          metadata: {
+            granteeId: revoked.granteeId,
+            revokedAt: revoked.revokedAt,
+            status: revoked.status,
+          },
+        });
         return Response.json({ data: revoked });
       } catch (err) {
         if (err instanceof DisclosurePersistenceError) {
+          await recordAudit({
+            eventType: "DISCLOSURE_ACCESS_DENIED",
+            actorId: auth.actor.userId,
+            actorRole: auth.actor.role,
+            disclosureId: parsedId.data,
+            evidenceIds: [],
+            errorCode: err.code,
+            metadata: { reason: err.message },
+          });
           return errorResponse(err.status, err.code, err.message);
         }
+        await recordAudit({
+          eventType: "DISCLOSURE_ACCESS_DENIED",
+          actorId: auth.actor.userId,
+          actorRole: auth.actor.role,
+          disclosureId: parsedId.data,
+          evidenceIds: [],
+          errorCode: "INTERNAL_ERROR",
+        });
         return errorResponse(500, "INTERNAL_ERROR", "Unable to revoke disclosure");
       }
     },
@@ -240,5 +491,6 @@ export function createRuntimeDisclosureHandlers(
   return createDisclosureHandlers({
     authenticator: createEnvAuthenticator(env),
     repository: new SupabaseDisclosureCrudRepository(createDisclosureServiceClient(url, serviceRoleKey)),
+    auditRepository: new SupabaseAuditRepository(createDisclosureServiceClient(url, serviceRoleKey)),
   });
 }

@@ -16,28 +16,27 @@ import { parseUuidList } from "@/components/client-api";
 describe("Phase 3 Frontend UI & Security", () => {
   it("renders Overview page with navigation, security summary, and 503 containment notice", () => {
     const html = renderToStaticMarkup(createElement(OverviewPage));
-    expect(html).toContain("WorkFlow-Atlas");
-    expect(html).toContain("140 Passed (Local)");
-    expect(html).toContain("6 live staging security tests");
-    expect(html).toContain("HTTP 503 SERVICE_UNAVAILABLE");
+    expect(html).toContain("WORKFLOW-ATLAS");
+    expect(html).toContain("Choose a workspace to explore the evidence workflow");
     expect(html).toContain('href="/candidate"');
     expect(html).toContain('href="/employer"');
+    expect(html).toContain('href="/reviewer"');
   });
 
-  it("renders Candidate Dashboard with in-memory token panel, 503 containment, and validation/proof/disclosure sections", () => {
+  it("renders Candidate Dashboard with login panel, 503 containment, and validation/proof/disclosure sections", () => {
     const html = renderToStaticMarkup(createElement(CandidateDashboardPage));
     expect(html).toContain("Candidate Dashboard");
-    expect(html).toContain("In-Memory Only");
+    expect(html).toContain("Sign In");
     expect(html).toContain("HTTP 503 Contained");
     expect(html).toContain("Run Metadata Validation");
     expect(html).toContain("Create Ed25519 Proof");
     expect(html).toContain("Create Disclosure");
   });
 
-  it("renders Employer Dashboard with in-memory token panel and proof verification controls", () => {
+  it("renders Employer Dashboard with login panel and proof verification controls", () => {
     const html = renderToStaticMarkup(createElement(EmployerDashboardPage));
     expect(html).toContain("Employer Dashboard");
-    expect(html).toContain("In-Memory Only");
+    expect(html).toContain("Sign In");
     expect(html).toContain("Verify Stored Proof");
     expect(html).toContain("Verify Standalone Payload");
   });
@@ -80,7 +79,7 @@ describe("Phase 3 Frontend UI & Security", () => {
     expect(verifyHtml).toContain("POST /api/proofs/verify");
 
     const reviewerHtml = renderToStaticMarkup(createElement(ReviewerConceptPage));
-    expect(reviewerHtml).toContain("UI Concept — Backend Not Implemented");
+    expect(reviewerHtml).toContain("REVIEWER / HUMAN REVIEW");
   });
 
   it("contains zero forbidden secrets, storage APIs, or dangerouslySetInnerHTML in frontend files", () => {
@@ -95,7 +94,7 @@ describe("Phase 3 Frontend UI & Security", () => {
       "app/employer/verify/page.tsx",
       "app/reviewer/page.tsx",
       "components/ApiStatusBanner.tsx",
-      "components/TokenSessionPanel.tsx",
+      "components/auth/login-panel.tsx",
       "components/client-api.ts",
       "components/dashboard/icons.tsx",
     ];

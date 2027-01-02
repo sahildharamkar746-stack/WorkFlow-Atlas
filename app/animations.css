@@ -1,0 +1,177 @@
+/* Subtle, restrained enterprise animations layered over the Phase 10.12 design system */
+
+@keyframes wfaRiseIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes wfaPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes wfaGrowBar {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes wfaPulseHalo {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(40, 122, 96, 0.38);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(40, 122, 96, 0);
+  }
+}
+
+@keyframes wfaShimmer {
+  0% {
+    opacity: 0.58;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0.58;
+  }
+}
+
+/* Smooth entrance on main workspace views */
+.page-stack,
+.candidate-dashboard {
+  animation: wfaRiseIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Subtle staggered lift for metric grids */
+.metric-grid > *,
+.candidate-dashboard__metrics > *,
+.reviewer-summary-grid > * {
+  animation: wfaRiseIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.metric-grid > *:nth-child(2),
+.candidate-dashboard__metrics > *:nth-child(2),
+.reviewer-summary-grid > *:nth-child(2) {
+  animation-delay: 45ms;
+}
+.metric-grid > *:nth-child(3),
+.candidate-dashboard__metrics > *:nth-child(3),
+.reviewer-summary-grid > *:nth-child(3) {
+  animation-delay: 90ms;
+}
+.metric-grid > *:nth-child(4),
+.candidate-dashboard__metrics > *:nth-child(4) {
+  animation-delay: 135ms;
+}
+
+/* Elevated card & surface micro-interactions */
+.metric-card,
+.candidate-dashboard__metric,
+.candidate-dashboard__panel,
+.candidate-dashboard__profile,
+.panel,
+.review-case-card,
+.passport-callout {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease;
+}
+
+.metric-card:hover,
+.candidate-dashboard__metric:hover,
+.review-case-card:hover {
+  transform: translateY(-2px);
+  border-color: #cfd8e4;
+  box-shadow: 0 4px 12px rgba(20, 36, 58, 0.055), 0 12px 28px rgba(20, 36, 58, 0.045);
+}
+
+/* Sidebar navigation link polish */
+.nav-link {
+  transition:
+    background-color 150ms ease,
+    color 150ms ease,
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms ease;
+}
+.nav-link:hover svg {
+  transform: translateX(2px);
+}
+.nav-link svg {
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms ease;
+}
+
+/* Tactile button press */
+.button:active:not(:disabled),
+.btn:active:not(:disabled),
+.topbar-auth-btn:active:not(:disabled),
+.sidebar-auth-cta:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Popovers & auth dropdowns */
+.account-popover,
+.evidence-details-popover {
+  transform-origin: top right;
+  animation: wfaPopIn 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Live session dot calm pulse */
+.demo-pill--live span,
+.preview-live-dot i {
+  animation: wfaPulseHalo 2.6s ease-in-out infinite;
+}
+
+/* Skill bar progress fill */
+.candidate-dashboard__skill-track span,
+.skill-track span {
+  transform-origin: left center;
+  animation: wfaGrowBar 650ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Subtle table row hover */
+.evidence-table tbody tr {
+  transition: background-color 140ms ease;
+}
+.evidence-table tbody tr:hover {
+  background-color: #f8fafd;
+}
+
+/* Smooth loading shimmer */
+.api-list-state,
+.api-table-state,
+.evidence-feed-loading {
+  animation: wfaShimmer 1.8s ease-in-out infinite;
+}
+.api-list-empty,
+.api-table-empty {
+  animation: none;
+}
+
+/* Smooth banner reveal */
+.banner,
+.demo-banner {
+  animation: wfaRiseIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+  }
+}

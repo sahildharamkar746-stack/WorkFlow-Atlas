@@ -1,0 +1,76 @@
+/* Phase 10.7 + 10.12: scoped responsive refinements across the workspaces. */
+.page-content,
+.main-column,
+.page-stack { min-width: 0; }
+.table-scroll { max-width: 100%; overscroll-behavior-inline: contain; -webkit-overflow-scrolling: touch; }
+.table-scroll:focus-visible { outline: 0; box-shadow: var(--focus-ring); }
+.demo-banner > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
+.welcome-row > div { min-width: 0; }
+.welcome-row .button { flex: 0 0 auto; }
+.evidence-reference,
+.proof-field strong,
+.review-evidence-meta code { overflow-wrap: anywhere; word-break: break-word; }
+
+/* Phase 10.10: keep compact supporting text readable against its surfaces. */
+:where(
+  .topbar-divider,
+  .micro-label,
+  .record-count,
+  .table-muted,
+  .confidence-note,
+  .muted-small,
+  .profile-meta,
+  .metric-foot-neutral,
+  .metric-context,
+  .activity-meta,
+  .skill-category,
+  .evidence-reference,
+  .selection-count,
+  .disclosure-card-heading p,
+  .toggle-row p,
+  .selectable-copy small,
+  .selectable-score small,
+  .preview-label,
+  .preview-person > div > span,
+  .preview-chip,
+  .meta-separator,
+  .check-ring-neutral,
+  .verification-checks small,
+  .sentinel-overline,
+  .synthetic-tag
+) { color: #40536d !important; }
+.preview-section-title span { color: #fff; background: #40536d; }
+
+@media (max-width: 850px) {
+  .metric-grid,
+  .reviewer-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .passport-page .passport-lower-grid,
+  .employer-dashboard .employer-content-grid,
+  .employer-dashboard .employer-bottom-grid { grid-template-columns: minmax(0, 1fr); }
+  .reviewer-dashboard .review-case-body { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (max-width: 600px) {
+  .welcome-row .button { min-height: 2.75rem; max-width: 100%; white-space: normal; }
+  .demo-banner { align-items: flex-start; }
+  .candidate-disclosure-page .disclosure-layout,
+  .candidate-disclosure-page .disclosure-preview-column { grid-template-columns: minmax(0, 1fr); }
+  .candidate-disclosure-page .preview-heading { grid-column: auto; }
+  .candidate-disclosure-page .preview-card { grid-row: auto; }
+  .candidate-disclosure-page .selectable-copy { min-width: 0; }
+  .candidate-disclosure-page .selectable-copy strong,
+  .candidate-disclosure-page .selectable-copy small { white-space: normal; overflow-wrap: anywhere; }
+  .candidate-disclosure-page .disclosure-card-heading { align-items: flex-start; }
+  .candidate-disclosure-page .privacy-note,
+  .candidate-disclosure-page .button-disabled { grid-column: auto; }
+  .table-scroll { margin-inline: 0; border-radius: var(--radius-sm); }
+}
+
+@media (max-width: 360px) {
+  .page-content { padding-inline: 0.75rem; }
+  .topbar { padding-inline: 0.75rem; }
+  .topbar-right { gap: 0.5rem; }
+  .metric-grid,
+  .reviewer-summary-grid { grid-template-columns: minmax(0, 1fr); }
+  .employer-dashboard .employer-proof-copy { min-width: 0; }
+}

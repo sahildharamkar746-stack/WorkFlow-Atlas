@@ -24,7 +24,7 @@ export async function callApi(
   endpoint: string,
   options: {
     method: "GET" | "POST" | "PATCH" | "DELETE";
-    token?: string;
+    token?: string | null;
     idempotencyKey?: string;
     body?: unknown;
   },

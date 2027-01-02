@@ -3,14 +3,15 @@
 import Link from "next/link";
 import { useState } from "react";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
-import { TokenSessionPanel } from "@/components/TokenSessionPanel";
+import { LoginPanel } from "@/components/auth/login-panel";
+import { RoleGuard } from "@/components/auth/role-guard";
 import { callApi, parseUuidList, UUID_REGEX } from "@/components/client-api";
 import { DisclosureOverview } from "@/components/dashboard/disclosure-overview";
 import { Icon } from "@/components/dashboard/icons";
-import "../../member4.css";
+import { useAuth } from "@/lib/auth/client-auth";
 
 function DisclosureWorkspaceTools() {
-  const [token, setToken] = useState("");
+  const { token } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [granteeId, setGranteeId] = useState("");
   const [evidenceIds, setEvidenceIds] = useState("");
@@ -87,7 +88,7 @@ function DisclosureWorkspaceTools() {
           <span className="muted" style={{ fontSize: "0.75rem", letterSpacing: "0.06em" }}>
             CANDIDATE / DISCLOSURE CONTROLS
           </span>
-          <h1 style={{ margin: "0.15rem 0 0.25rem" }}>Candidate Disclosures</h1>
+          <h2 style={{ margin: "0.15rem 0 0.25rem" }}>Candidate Disclosures</h2>
           <p className="muted" style={{ margin: 0 }}>
             Create, inspect, and revoke employer-scoped disclosures via <code>/api/disclosures</code>.
           </p>
@@ -97,7 +98,7 @@ function DisclosureWorkspaceTools() {
         </Link>
       </div>
 
-      <TokenSessionPanel roleLabel="Candidate" token={token} onChange={setToken} />
+      <LoginPanel />
 
       <section className="grid-2">
         <article className="card stack-sm">
@@ -187,12 +188,20 @@ function DisclosureWorkspaceTools() {
 
       {clientError ? <div className="banner banner-err">{clientError}</div> : null}
       <ApiStatusBanner title="Disclosure API Response" result={result} />
-
-
     </div>
   );
 }
 
 export default function CandidateDisclosurePage() {
-  return <div className="page-stack"><DisclosureOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><DisclosureWorkspaceTools /></details></div>;
+  return (
+    <div className="page-stack candidate-disclosure-page">
+      <RoleGuard requiredRole="candidate">
+        <DisclosureOverview />
+        <details className="workspace-tools">
+          <summary>Workspace API tools</summary>
+          <DisclosureWorkspaceTools />
+        </details>
+      </RoleGuard>
+    </div>
+  );
 }

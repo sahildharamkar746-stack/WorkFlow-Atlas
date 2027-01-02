@@ -20,6 +20,9 @@ const row: EvidenceRow = {
   event_type: input.eventType, title: input.title, description: input.description,
   timestamp: input.timestamp, duration_minutes: input.durationMinutes,
   source: input.source, evidence_reference: input.evidenceReference,
+  candidate_id: null, actor_id: null, inserted_at: input.timestamp,
+  payload_digest: null, idempotency_key: null, request_digest: null,
+  validation_id: null,
 };
 const event = { ...input, id: row.id, timestamp: "2026-12-27T10:00:00.000Z" };
 
@@ -33,7 +36,16 @@ describe("Supabase evidence persistence", () => {
     mocks.from.mockReturnValue(query);
     expect(await evidenceRepository.create(input)).toEqual(event);
     expect(mocks.from).toHaveBeenCalledWith("evidence_events");
-    const { id: _id, ...insert } = row;
+    const insert = {
+      persona: input.persona,
+      event_type: input.eventType,
+      title: input.title,
+      description: input.description,
+      timestamp: input.timestamp,
+      duration_minutes: input.durationMinutes,
+      source: input.source,
+      evidence_reference: input.evidenceReference,
+    };
     expect(query.insert).toHaveBeenCalledWith(insert);
   });
 

@@ -44,6 +44,7 @@ export interface SecuredEvidenceRepository {
   listForDisclosedIds(params: {
     candidateId: string;
     evidenceIds: readonly string[];
+    disclosureId?: string;
     accessToken?: string;
     limit: number;
     offset: number;
@@ -56,6 +57,7 @@ export interface SecuredEvidenceRepository {
   getForEmployer(params: {
     id: string;
     candidateId: string;
+    disclosureId?: string;
     accessToken?: string;
   }): Promise<EvidenceEvent | null>;
 }
@@ -76,16 +78,20 @@ export function toEvidenceEvent(row: EvidenceRow): EvidenceEvent {
 
 export const evidenceRepository: EvidenceRepository = {
   async create(input) {
-    const { data, error } = await getSupabaseClient().from("evidence_events").insert({
-      persona: input.persona,
-      event_type: input.eventType,
-      title: input.title,
-      description: input.description,
-      timestamp: input.timestamp,
-      duration_minutes: input.durationMinutes,
-      source: input.source,
-      evidence_reference: input.evidenceReference,
-    }).select().single();
+    const { data, error } = await getSupabaseClient()
+      .from("evidence_events")
+      .insert({
+        persona: input.persona,
+        event_type: input.eventType,
+        title: input.title,
+        description: input.description,
+        timestamp: input.timestamp,
+        duration_minutes: input.durationMinutes,
+        source: input.source,
+        evidence_reference: input.evidenceReference,
+      } as any)
+      .select()
+      .single();
     if (error || !data) throw new Error("Evidence creation failed");
     return toEvidenceEvent(data);
   },
@@ -113,6 +119,19 @@ export const evidenceRepository: EvidenceRepository = {
   },
 };
 
+/**
+ * Creates a user-scoped Supabase client for RLS-enforced reads.
+ *
+ * When `accessToken` is provided, the client carries the authenticated user's JWT,
+ * and PostgreSQL RLS policies (e.g. `evidence_events_select_disclosed`,
+ * `evidence_events_select_own`) enforce authorization at the database layer.
+ *
+ * When `accessToken` is absent, this falls back to the service-role client, which
+ * bypasses RLS. This fallback exists only for backward compatibility; all
+ * authenticated employer/candidate evidence reads must supply an access token.
+ * Direct service-role reads of `evidence_events` bypass RLS and must not be used
+ * as a substitute for user-scoped reads.
+ */
 function getReadClient(accessToken?: string) {
   if (accessToken && process.env.SUPABASE_URL?.trim() && process.env.SUPABASE_ANON_KEY?.trim()) {
     return createUserScopedSupabaseClient(accessToken);
@@ -120,6 +139,21 @@ function getReadClient(accessToken?: string) {
   return getSupabaseClient();
 }
 
+/**
+ * Service-role write-path security boundary.
+ *
+ * The Supabase service-role client used by `getSupabaseClient()` bypasses PostgreSQL Row
+ * Level Security (RLS). All evidence write operations MUST go through the approved
+ * `ingest_validated_evidence_atomic` RPC, which is responsible for enforcing:
+ *   - Candidate ownership (candidate_id = actor_id = authenticated user)
+ *   - Validation binding (validation_id references a validated ingest record)
+ *   - Idempotency via the (candidate_id, idempotency_key) unique index
+ *   - Atomicity across evidence_events and evidence_validation_results
+ *
+ * Direct service-role table INSERT, UPDATE, or DELETE operations on `evidence_events`
+ * must NOT be introduced as a substitute for the RPC. Any future direct write path
+ * requires separate security review and authorization.
+ */
 export const securedEvidenceRepository: SecuredEvidenceRepository = {
   async ingestValidated(params) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -203,9 +237,15 @@ export const securedEvidenceRepository: SecuredEvidenceRepository = {
     return { data: (data as EvidenceRow[]).map(toEvidenceEvent), total: count };
   },
 
-  async listForDisclosedIds({ candidateId, evidenceIds, accessToken, limit, offset }) {
+  async listForDisclosedIds({ candidateId, evidenceIds, disclosureId, accessToken, limit, offset }) {
     const ids = Array.from(new Set(evidenceIds));
     if (ids.length === 0) return { data: [], total: 0 };
+
+    // disclosureId is provided by the handler after disclosure authorization
+    // has been verified via the DisclosureAuthorizationPort. The repository
+    // accepts it for defense-in-depth context; RLS enforcement on the
+    // user-scoped client provides the database-level backstop.
+    void disclosureId;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const client = getReadClient(accessToken) as any;
@@ -248,7 +288,13 @@ export const securedEvidenceRepository: SecuredEvidenceRepository = {
     return data ? toEvidenceEvent(data as EvidenceRow) : null;
   },
 
-  async getForEmployer({ id, candidateId, accessToken }) {
+  async getForEmployer({ id, candidateId, disclosureId, accessToken }) {
+    // disclosureId is provided by the handler after disclosure authorization
+    // has been verified via the DisclosureAuthorizationPort. The repository
+    // accepts it for defense-in-depth context; RLS enforcement on the
+    // user-scoped client provides the database-level backstop.
+    void disclosureId;
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const client = getReadClient(accessToken) as any;
     const { data, error } = await client

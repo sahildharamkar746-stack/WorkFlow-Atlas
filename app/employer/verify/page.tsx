@@ -3,15 +3,18 @@
 import Link from "next/link";
 import { useState } from "react";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
-import { TokenSessionPanel } from "@/components/TokenSessionPanel";
+import { LoginPanel } from "@/components/auth/login-panel";
+import { RoleGuard } from "@/components/auth/role-guard";
 import { callApi, UUID_REGEX } from "@/components/client-api";
 import { Icon } from "@/components/dashboard/icons";
+import { useAuth } from "@/lib/auth/client-auth";
+import "../employer.css";
 
 function describeVerificationOutcome(result: ApiResultState | null): { badge: string; className: string; detail: string } {
   if (!result) {
     return {
       badge: "Not Run",
-      className: "badge-warn",
+      className: "proof-state-not-run",
       detail: "No backend verification has been run in this session.",
     };
   }
@@ -60,8 +63,8 @@ function describeVerificationOutcome(result: ApiResultState | null): { badge: st
   };
 }
 
-export default function EmployerVerifyPage() {
-  const [token, setToken] = useState("");
+function EmployerVerifyTools() {
+  const { token } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [disclosureId, setDisclosureId] = useState("");
   const [proofId, setProofId] = useState("");
@@ -155,32 +158,41 @@ export default function EmployerVerifyPage() {
   const outcome = describeVerificationOutcome(result);
 
   return (
-    <div className="stack-md">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+    <div className="page-stack employer-verify-page">
+      <div className="demo-banner">
+        <span className="demo-banner-icon">
+          <Icon name="shield" size={16} />
+        </span>
+        <span>
+          <strong>Cryptographic verification interface</strong> — verification runs against the
+          backend Ed25519 key registry; no proof values are fabricated.
+        </span>
+        <span className="banner-spacer" />
+      </div>
+
+      <section className="welcome-row">
         <div>
-          <span className="muted" style={{ fontSize: "0.75rem", letterSpacing: "0.06em" }}>
-            EMPLOYER / CRYPTOGRAPHIC VERIFICATION
-          </span>
-          <h1 style={{ margin: "0.15rem 0 0.25rem" }}>Employer Verification</h1>
-          <p className="muted" style={{ margin: 0 }}>
+          <div className="eyebrow">EMPLOYER / CRYPTOGRAPHIC VERIFICATION</div>
+          <h1>Employer Verification</h1>
+          <p className="page-intro">
             Verify disclosed Ed25519 proofs and inspect public signing keys via backend APIs.
           </p>
         </div>
-        <Link href="/employer" className="btn">
-          Back to Employer Dashboard
+        <Link href="/employer" className="button button-outline">
+          <Icon name="chevron" size={15} /> Back to Employer Dashboard
         </Link>
-      </div>
+      </section>
 
-      <TokenSessionPanel roleLabel="Employer" token={token} onChange={setToken} />
-
-      <section className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-          <h2 style={{ display: "flex", alignItems: "center", gap: "0.45rem", margin: 0 }}>
-            <Icon name="shield" size={18} /> Verification Status
-          </h2>
-          <span className={`badge ${outcome.className}`}>{outcome.badge}</span>
+      <section className="verification-result-card panel">
+        <div className="result-emblem">
+          <Icon name="shield" size={23} />
         </div>
-        <p className="muted" style={{ marginBottom: 0 }}>{outcome.detail}</p>
+        <div className="result-content">
+          <span className="micro-label">OVERALL VERIFICATION STATUS</span>
+          <h2>Verification Status: {outcome.badge}</h2>
+          <p>{outcome.detail}</p>
+        </div>
+        <span className={`proof-state-pill ${outcome.className}`}>{outcome.badge}</span>
       </section>
 
       <section className="grid-2">
@@ -240,6 +252,21 @@ export default function EmployerVerifyPage() {
 
       {clientError ? <div className="banner banner-err">{clientError}</div> : null}
       <ApiStatusBanner title="Verification API Response" result={result} />
+
+      <details className="workspace-tools">
+        <summary>Session controls</summary>
+        <LoginPanel />
+      </details>
+    </div>
+  );
+}
+
+export default function EmployerVerifyPage() {
+  return (
+    <div className="page-stack">
+      <RoleGuard requiredRole="employer">
+        <EmployerVerifyTools />
+      </RoleGuard>
     </div>
   );
 }

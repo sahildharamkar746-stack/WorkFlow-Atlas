@@ -5,12 +5,15 @@ import { PassportOverview } from "@/components/dashboard/passport-overview";
 import Link from "next/link";
 import { useState } from "react";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
-import { TokenSessionPanel } from "@/components/TokenSessionPanel";
+import { LoginPanel } from "@/components/auth/login-panel";
+import { RoleGuard } from "@/components/auth/role-guard";
 import { callApi } from "@/components/client-api";
 import { Icon } from "@/components/dashboard/icons";
+import { useAuth } from "@/lib/auth/client-auth";
+import "./passport.css";
 
 function PassportWorkspaceTools() {
-  const [token, setToken] = useState("");
+  const { token } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [evidenceResult, setEvidenceResult] = useState<ApiResultState | null>(null);
   const [proofsResult, setProofsResult] = useState<ApiResultState | null>(null);
@@ -45,7 +48,7 @@ function PassportWorkspaceTools() {
           <span className="muted" style={{ fontSize: "0.75rem", letterSpacing: "0.06em" }}>
             CANDIDATE / EVIDENCE PASSPORT
           </span>
-          <h1 style={{ margin: "0.15rem 0 0.25rem" }}>Evidence Passport</h1>
+          <h2 style={{ margin: "0.15rem 0 0.25rem" }}>Evidence Passport</h2>
           <p className="muted" style={{ margin: 0 }}>
             Inspect candidate evidence containment status and signed Ed25519 proof records.
           </p>
@@ -55,7 +58,7 @@ function PassportWorkspaceTools() {
         </Link>
       </div>
 
-      <TokenSessionPanel roleLabel="Candidate" token={token} onChange={setToken} />
+      <LoginPanel />
 
       <section className="card stack-sm">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
@@ -130,5 +133,15 @@ function PassportWorkspaceTools() {
 }
 
 export default function CandidatePassportPage() {
-  return <div className="page-stack"><PassportOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><PassportWorkspaceTools /></details></div>;
+  return (
+    <div className="page-stack">
+      <RoleGuard requiredRole="candidate">
+        <PassportOverview />
+        <details className="workspace-tools">
+          <summary>Workspace API tools</summary>
+          <PassportWorkspaceTools />
+        </details>
+      </RoleGuard>
+    </div>
+  );
 }

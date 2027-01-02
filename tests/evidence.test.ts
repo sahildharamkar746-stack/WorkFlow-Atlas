@@ -246,6 +246,13 @@ it("maps database columns to the existing evidence contract", () => {
       duration_minutes: input.durationMinutes,
       source: input.source,
       evidence_reference: input.evidenceReference,
+      candidate_id: null,
+      actor_id: null,
+      inserted_at: "2026-12-27T12:00:00+02:00",
+      payload_digest: null,
+      idempotency_key: null,
+      request_digest: null,
+      validation_id: null,
     }),
   ).toEqual(event);
 });

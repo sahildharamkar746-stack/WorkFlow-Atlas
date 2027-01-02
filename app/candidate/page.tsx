@@ -3,11 +3,14 @@
 import { useState } from "react";
 import { CandidateOverview } from "@/components/dashboard/candidate-overview";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
-import { TokenSessionPanel } from "@/components/TokenSessionPanel";
+import { LoginPanel } from "@/components/auth/login-panel";
+import { RoleGuard } from "@/components/auth/role-guard";
 import { callApi, parseUuidList, UUID_REGEX } from "@/components/client-api";
+import { useAuth } from "@/lib/auth/client-auth";
+import "./candidate-dashboard.css";
 
 function WorkspaceTools() {
-  const [token, setToken] = useState("");
+  const { token, actor } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
 
   // Containment test state
@@ -57,20 +60,29 @@ function WorkspaceTools() {
       setValidationError("Duration minutes must be a positive integer.");
       return;
     }
+    if (!actor?.userId) {
+      setValidationError("Authenticated candidate session is required to validate evidence.");
+      return;
+    }
     setBusy("validate");
     const res = await callApi("/api/v1/evidence/validate", {
       method: "POST",
       token,
       idempotencyKey: crypto.randomUUID(),
       body: {
-        persona,
-        eventType,
-        title: title.trim(),
-        description: description.trim(),
-        timestamp: timestamp.trim(),
-        durationMinutes: mins,
-        source,
-        evidenceReference: evidenceReference.trim(),
+        schemaVersion: 1,
+        candidateId: actor.userId,
+        event: {
+          id: crypto.randomUUID(),
+          persona,
+          eventType,
+          title: title.trim(),
+          description: description.trim(),
+          timestamp: timestamp.trim(),
+          durationMinutes: mins,
+          source,
+          evidenceReference: evidenceReference.trim(),
+        },
       },
     });
     setValidationResult(res);
@@ -164,13 +176,13 @@ function WorkspaceTools() {
   return (
     <div className="stack-md">
       <div>
-        <h1 style={{ margin: "0 0 0.25rem" }}>Candidate Dashboard</h1>
+        <h2 style={{ margin: "0 0 0.25rem" }}>Candidate Dashboard</h2>
         <p className="muted" style={{ margin: 0 }}>
           Validate evidence metadata, manage Ed25519 proofs, and control employer disclosures.
         </p>
       </div>
 
-      <TokenSessionPanel roleLabel="Candidate" token={token} onChange={setToken} />
+      <LoginPanel />
 
       <section className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
@@ -355,5 +367,15 @@ function WorkspaceTools() {
 }
 
 export default function CandidateDashboardPage() {
-  return <div className="page-stack"><CandidateOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><WorkspaceTools /></details></div>;
+  return (
+    <div className="page-stack">
+      <RoleGuard requiredRole="candidate">
+        <CandidateOverview />
+        <details className="workspace-tools">
+          <summary>Workspace API tools</summary>
+          <WorkspaceTools />
+        </details>
+      </RoleGuard>
+    </div>
+  );
 }

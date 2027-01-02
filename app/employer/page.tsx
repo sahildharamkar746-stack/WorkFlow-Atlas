@@ -3,8 +3,11 @@
 import { useState } from "react";
 import { EmployerOverview } from "@/components/employer/employer-overview";
 import { ApiStatusBanner, type ApiResultState } from "@/components/ApiStatusBanner";
-import { TokenSessionPanel } from "@/components/TokenSessionPanel";
+import { LoginPanel } from "@/components/auth/login-panel";
+import { RoleGuard } from "@/components/auth/role-guard";
 import { callApi, UUID_REGEX } from "@/components/client-api";
+import { useAuth } from "@/lib/auth/client-auth";
+import "./employer.css";
 
 function classifyOutcome(result: ApiResultState | null): string | null {
   if (!result) return null;
@@ -24,7 +27,7 @@ function classifyOutcome(result: ApiResultState | null): string | null {
 }
 
 function WorkspaceTools() {
-  const [token, setToken] = useState("");
+  const { token } = useAuth();
   const [busy, setBusy] = useState<string | null>(null);
   const [disclosureId, setDisclosureId] = useState("");
   const [proofId, setProofId] = useState("");
@@ -112,13 +115,13 @@ function WorkspaceTools() {
   return (
     <div className="stack-md">
       <div>
-        <h1 style={{ margin: "0 0 0.25rem" }}>Employer Dashboard</h1>
+        <h2 style={{ margin: "0 0 0.25rem" }}>Employer Dashboard</h2>
         <p className="muted" style={{ margin: 0 }}>
           Retrieve disclosed proofs and verify Ed25519 signatures against the authoritative key registry.
         </p>
       </div>
 
-      <TokenSessionPanel roleLabel="Employer" token={token} onChange={setToken} />
+      <LoginPanel />
 
       <section className="grid-2">
         <article className="card stack-sm">
@@ -184,5 +187,15 @@ function WorkspaceTools() {
 }
 
 export default function EmployerDashboardPage() {
-  return <div className="page-stack"><EmployerOverview /><details className="workspace-tools"><summary>Workspace API tools</summary><WorkspaceTools /></details></div>;
+  return (
+    <div className="page-stack">
+      <RoleGuard requiredRole="employer">
+        <EmployerOverview />
+        <details className="workspace-tools">
+          <summary>Workspace API tools</summary>
+          <WorkspaceTools />
+        </details>
+      </RoleGuard>
+    </div>
+  );
 }
