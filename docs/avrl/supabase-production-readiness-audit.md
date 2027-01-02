@@ -286,3 +286,11 @@
 - **Failure Recovery Strategy:** If step 5 or delivery fails, the user remains safely unconfirmed (`email_confirm: false`) with its verified trusted `app_metadata.role` persisted — re-running link generation never loses the role or creates duplicates.
 - **Changed Files:** `lib/auth/production-provisioning.ts`, `tests/production-provisioning.test.ts`, `docs/avrl/supabase-production-readiness-audit.md`.
 - **Validation:** `npm run typecheck` exit `0`, `npm run build` exit `0` (`32` routes), full Vitest re-run verified cleanly (`9/9` provisioning tests, `307` total passing, `6` skipped, `0` failed).
+
+## 20. Phase G4.8B — Safe Provisioning Dry-Run (Local Only)
+- **Verdict:** **`PASS`** (zero production users created, zero invitations sent, zero commits/pushes/deploys; Sections 16–19 preserved).
+- **API Design:** Added explicit `dryRunProvisioningIdentities({ admin, targets })` returning `ProvisioningDryRunResult` (`mode: "dry_run"`, `plannedActions`, `hasConflicts`, `canProceed`). `provisionProductionIdentities(...)` remains unchanged and is **not** dry-run by default.
+- **Read-Only vs Mutating:**
+  - Read-only: `validateProvisioningTargets(targets)` + `admin.listUsers()` only.
+  - Mutating: **none** — never calls `createUser`, `getUserById`, `generateLink`, or `deliverInviteLink`.
+- **Changed Files:** `lib/auth/production-provisioning.ts`, `tests/production-provisioning.test.ts`, `docs/avrl/supabase-production-readiness-audit.md`.

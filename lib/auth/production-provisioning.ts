@@ -42,6 +42,21 @@ export interface ProvisioningResult {
   linkDelivered: boolean;
 }
 
+export interface ProvisioningDryRunEntry {
+  email: string;
+  role: ActorRole;
+  userId?: string;
+  status: "would_provision" | "already_provisioned" | "conflict";
+  existingRole?: string;
+}
+
+export interface ProvisioningDryRunResult {
+  mode: "dry_run";
+  plannedActions: ProvisioningDryRunEntry[];
+  hasConflicts: boolean;
+  canProceed: boolean;
+}
+
 const VALID_ROLES = new Set<ActorRole>(["candidate", "employer", "reviewer"]);
 
 export function validateProvisioningTargets(targets: readonly ProvisioningTarget[]): void {
@@ -188,4 +203,68 @@ export async function provisionProductionIdentities(params: {
   }
 
   return results;
+}
+
+/**
+ * Explicit read-only dry-run preflight for production Auth provisioning.
+ * Calls ONLY validateProvisioningTargets() and admin.listUsers().
+ * Never calls createUser, getUserById, generateLink, or any invitation mailer.
+ */
+export async function dryRunProvisioningIdentities(params: {
+  admin: Pick<AuthAdminClientPort, "listUsers">;
+  targets: readonly ProvisioningTarget[];
+}): Promise<ProvisioningDryRunResult> {
+  assertServerOnlyExecution("dryRunProvisioningIdentities");
+  validateProvisioningTargets(params.targets);
+
+  const listRes = await params.admin.listUsers();
+  if (listRes.error) {
+    throw new Error(`Dry-run preflight failed while reading existing Auth users: ${listRes.error.message}`);
+  }
+
+  const byEmail = new Map<string, ProvisionedUserRecord>();
+  for (const user of listRes.data.users) {
+    if (typeof user.email === "string") {
+      byEmail.set(user.email.trim().toLowerCase(), user);
+    }
+  }
+
+  const plannedActions: ProvisioningDryRunEntry[] = [];
+  let hasConflicts = false;
+
+  for (const target of params.targets) {
+    const email = target.email.trim().toLowerCase();
+    const existing = byEmail.get(email);
+    if (!existing) {
+      plannedActions.push({ email, role: target.role, status: "would_provision" });
+      continue;
+    }
+
+    const existingRole = existing.app_metadata?.role;
+    if (existingRole === target.role) {
+      plannedActions.push({
+        email,
+        role: target.role,
+        userId: existing.id,
+        status: "already_provisioned",
+        existingRole: target.role,
+      });
+    } else {
+      hasConflicts = true;
+      plannedActions.push({
+        email,
+        role: target.role,
+        userId: existing.id,
+        status: "conflict",
+        existingRole: typeof existingRole === "string" ? existingRole : "none",
+      });
+    }
+  }
+
+  return {
+    mode: "dry_run",
+    plannedActions,
+    hasConflicts,
+    canProceed: !hasConflicts,
+  };
 }

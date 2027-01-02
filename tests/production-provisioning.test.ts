@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   assertServerAdminConfig,
+  dryRunProvisioningIdentities,
   provisionProductionIdentities,
   validateProvisioningTargets,
   type AuthAdminClientPort,
@@ -215,5 +216,80 @@ describe("Race-free production Auth Admin provisioning", () => {
         targets: [{ email: "shlokthakur117+reviewer@gmail.com", role: "reviewer" }],
       }),
     ).rejects.toThrow(/Conflicting existing role/);
+  });
+});
+
+describe("dryRunProvisioningIdentities (read-only preflight)", () => {
+  it("reports would_provision, already_provisioned, and conflict without performing any writes", async () => {
+    const admin = createInMemoryAdmin([
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        email: "shlokthakur117+candidate@gmail.com",
+        app_metadata: { role: "candidate" },
+      },
+      {
+        id: "22222222-2222-4222-8222-222222222222",
+        email: "shlokthakur117+employer@gmail.com",
+        app_metadata: { role: "candidate" },
+        user_metadata: { role: "employer" },
+      },
+    ]);
+
+    const result = await dryRunProvisioningIdentities({ admin, targets: TARGETS });
+    expect(result.mode).toBe("dry_run");
+    expect(result.hasConflicts).toBe(true);
+    expect(result.canProceed).toBe(false);
+    expect(result.plannedActions).toEqual([
+      {
+        email: "shlokthakur117+candidate@gmail.com",
+        role: "candidate",
+        userId: "11111111-1111-4111-8111-111111111111",
+        status: "already_provisioned",
+        existingRole: "candidate",
+      },
+      {
+        email: "shlokthakur117+employer@gmail.com",
+        role: "employer",
+        userId: "22222222-2222-4222-8222-222222222222",
+        status: "conflict",
+        existingRole: "candidate",
+      },
+      {
+        email: "shlokthakur117+reviewer@gmail.com",
+        role: "reviewer",
+        status: "would_provision",
+      },
+    ]);
+
+    // Strictly read-only: only listUsers was called.
+    expect(admin.callOrder).toEqual(["listUsers"]);
+    expect(admin.linkGeneratedCount).toBe(0);
+    expect(admin.users).toHaveLength(2);
+  });
+
+  it("reports canProceed=true for clean distinct targets and rejects invalid input", async () => {
+    const admin = createInMemoryAdmin();
+    const ok = await dryRunProvisioningIdentities({ admin, targets: TARGETS });
+    expect(ok.mode).toBe("dry_run");
+    expect(ok.hasConflicts).toBe(false);
+    expect(ok.canProceed).toBe(true);
+    expect(admin.callOrder).toEqual(["listUsers"]);
+
+    await expect(
+      dryRunProvisioningIdentities({
+        admin,
+        targets: [
+          { email: "dup@example.com", role: "candidate" },
+          { email: "dup@example.com", role: "employer" },
+        ],
+      }),
+    ).rejects.toThrow(/Duplicate email address/);
+  });
+
+  it("fails closed when read-only listUsers preflight errors", async () => {
+    const admin = createInMemoryAdmin([], { failListUsers: true });
+    await expect(dryRunProvisioningIdentities({ admin, targets: TARGETS })).rejects.toThrow(
+      /Dry-run preflight failed/,
+    );
   });
 });
